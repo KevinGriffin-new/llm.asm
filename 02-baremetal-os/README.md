@@ -156,6 +156,8 @@ Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneousl
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
 | `/halt` or `/quit` | Trigger clean ACPI S5 poweroff |
+| `/reboot` | Hard reset: 8042 KBC pulse (`0x64 <- 0xFE`), then `0xCF9 <- 0x02, 0x06`, then triple fault |
+| `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |
 | `/help` | Show available console commands |
 
 ### Multiboot Kernel Cmdline Options

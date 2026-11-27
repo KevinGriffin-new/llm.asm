@@ -31,6 +31,8 @@ global pit_delay_us
 global timer_init
 global timer_ns
 global qemu_shutdown
+global machine_reboot
+global check_reboot_key
 global g_tsc_hz
 global g_tsc_mhz
 
@@ -84,9 +86,12 @@ serial_putc:
     ret
 
 ; int32 serial_try_getc(void) -> eax = byte (0..255) or -1 if empty
+; A received serial BREAK (LSR.BI) is reported as REBOOT_KEY.
 serial_try_getc:
     mov     dx, COM1_LSR
     in      al, dx
+    test    al, 0x10                    ; BI (Break Interrupt)
+    jnz     .brk
     test    al, 0x01                    ; DR (Data Ready)
     jz      .none
     mov     dx, COM1_PORT
@@ -95,6 +100,11 @@ serial_try_getc:
     ret
 .none:
     mov     eax, -1
+    ret
+.brk:
+    mov     dx, COM1_PORT
+    in      al, dx                      ; drain the NUL byte that goes with a BREAK
+    mov     eax, REBOOT_KEY
     ret
 
 ; ============================================================================
@@ -512,6 +522,8 @@ console_readline:
     je      .got_cr
     cmp     eax, 4                      ; Ctrl-D (EOF)
     je      .got_eof
+    cmp     eax, REBOOT_KEY             ; Ctrl-R / serial BREAK -> hard reset
+    je      machine_reboot
     cmp     eax, 8                      ; Backspace
     je      .got_bs
     cmp     eax, 127                    ; DEL (Backspace over serial)
@@ -720,9 +732,73 @@ qemu_shutdown:
     jmp     .halt
 
 ; ============================================================================
+; 6. Hard Reset: 8042 KBC pulse -> 0xCF9 PCH reset -> triple fault
+; void machine_reboot(void) — never returns
+; ============================================================================
+machine_reboot:
+    cli
+    ; Let the UART finish sending whatever is queued (LSR.TEMT), bounded
+    mov     ecx, 0x100000
+.flush:
+    mov     dx, COM1_LSR
+    in      al, dx
+    test    al, 0x40
+    jnz     .kbc
+    pause
+    dec     ecx
+    jnz     .flush
+
+.kbc:
+    ; 1. 8042 keyboard controller: wait for input buffer empty, pulse reset
+    mov     ecx, 0x10000
+.kbc_wait:
+    in      al, PS2_STATUS
+    test    al, 0x02
+    jz      .kbc_go
+    pause
+    dec     ecx
+    jnz     .kbc_wait
+.kbc_go:
+    mov     al, KBC_CMD_RESET
+    out     PS2_STATUS, al
+    mov     edi, 50000                  ; give it 50 ms
+    call    pit_delay_us
+
+    ; 2. PCH Reset Control (0xCF9): SYS_RST, then SYS_RST|RST_CPU = hard reset
+    mov     dx, RST_CNT_PORT
+    mov     al, 0x02
+    out     dx, al
+    mov     edi, 10
+    call    pit_delay_us
+    mov     dx, RST_CNT_PORT
+    mov     al, 0x06
+    out     dx, al
+    mov     edi, 50000
+    call    pit_delay_us
+
+    ; 3. Triple fault: empty IDT, then any exception cannot be delivered
+    lidt    [rel null_idt_ptr]
+    int3
+.hang:
+    hlt
+    jmp     .hang
+
+; void check_reboot_key(void) — poll COM1 once; Ctrl-R/BREAK resets the box.
+; Other bytes typed while the model is busy are dropped. Clobbers eax, edx.
+check_reboot_key:
+    call    serial_try_getc
+    cmp     eax, REBOOT_KEY
+    je      machine_reboot
+    ret
+
+; ============================================================================
 ; Read-only Lookup Tables
 ; ============================================================================
 section .rodata
+
+align 8
+null_idt_ptr:   dw 0
+                dq 0
 
 ; Cyrillic U+0410..U+044F (А..Я, а..я) -> single-char ASCII translit for VGA
 cyr_ascii_tbl:

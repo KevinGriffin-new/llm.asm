@@ -35,6 +35,8 @@ extern console_readline
 extern timer_init
 extern timer_ns
 extern qemu_shutdown
+extern machine_reboot
+extern check_reboot_key
 
 extern mem_init
 extern smp_init
@@ -284,6 +286,13 @@ kernel_main:
     test    eax, eax
     jnz     .do_halt
 
+    ; /reboot — hard reset (KBC -> 0xCF9 -> triple fault)
+    mov     rdi, r12
+    lea     rsi, [rel cmd_reboot]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_reboot
+
     ; /clear, /new, /reset — reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
@@ -384,6 +393,14 @@ kernel_main:
     xor     esi, esi
     call    run_inference
     jmp     .repl_loop
+
+.do_reboot:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_reboot]
+    call    write_cstr
+    call    machine_reboot
 
 .do_halt:
     mov     dil, VGA_ATTR_YELLOW
@@ -491,6 +508,7 @@ run_inference:
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
 .prefill_lp:
+    call    check_reboot_key            ; Ctrl-R / BREAK works mid-prefill
     cmp     rbx, r12
     jae     .prefill_done
     mov     edi, [r14 + rbx*4]
@@ -527,6 +545,7 @@ run_inference:
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
 .decode_lp:
+    call    check_reboot_key            ; Ctrl-R / BREAK works mid-generation
     cmp     r15, rbx
     jae     .decode_done
     cmp     r14, [rbp + CTX_EOS_1]
@@ -1306,13 +1325,15 @@ ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_ctx:    db ", 28L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
+msg_reboot:     db "Rebooting...", 10, 0
 
 msg_nl:         db 10, 0
 msg_comma:      db ","
@@ -1335,6 +1356,7 @@ def_cpu_brand:  db "x86-64 Processor", 0
 bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
 
 cmd_halt:       db "/halt", 0
+cmd_reboot:     db "/reboot", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0
