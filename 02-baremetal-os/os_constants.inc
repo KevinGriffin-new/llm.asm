@@ -50,6 +50,11 @@
 %define VGA_ATTR_YELLOW     0x0E
 %define VGA_ATTR_WHITE      0x0F
 
+; --- Reset / reboot ---
+%define REBOOT_KEY          0x12            ; Ctrl-R (also sent for a serial BREAK)
+%define KBC_CMD_RESET       0xFE            ; 8042 pulse CPU reset line
+%define RST_CNT_PORT        0xCF9           ; Intel PCH Reset Control register
+
 ; --- PS/2 Keyboard ---
 %define PS2_DATA            0x60
 %define PS2_STATUS          0x64
