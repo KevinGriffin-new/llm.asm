@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # Fork CI: also run on pushes to work branches (drop before an upstream PR)
+    branches: [main, hot-reload]
   pull_request:
   workflow_dispatch:
     inputs:
