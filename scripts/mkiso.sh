@@ -41,7 +41,7 @@ terminal_output console serial
 set timeout=0
 set default=0
 
-menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3-0.6B in Pure x86-64 Assembly)" {
+menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3 in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
     module /boot/model.asmbin
     boot
