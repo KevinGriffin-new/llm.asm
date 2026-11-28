@@ -37,6 +37,10 @@ extern timer_ns
 extern qemu_shutdown
 extern machine_reboot
 extern check_reboot_key
+extern hr_save_boot_info
+extern hr_print_status
+extern hr_reload
+extern g_hr_reloaded
 
 extern mem_init
 extern smp_init
@@ -61,6 +65,8 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+global g_mod_start
+global g_mod_end
 
 ; ============================================================================
 ; void kernel_main(void)
@@ -75,6 +81,7 @@ kernel_main:
 
     ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
     call    serial_init
+    call    hr_save_boot_info           ; keep mmap/cmdline for /reload; detect handoff
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
 
@@ -181,8 +188,12 @@ kernel_main:
 
     ; 6. Print colored Bare-Metal OS Boot Banner (80-column clean)
     call    print_boot_banner
+    call    hr_print_status             ; build id + "[reload] hot-reload #N" line
 
-    ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
+    ; 7. Batch mode (if prompt= was supplied via kernel cmdline);
+    ;    skipped after a hot reload so a batch cmdline does not re-run
+    cmp     dword [rel g_hr_reloaded], 0
+    jne     .enter_repl
     cmp     dword [rel opt_has_prompt], 0
     je      .enter_repl
 
@@ -293,6 +304,13 @@ kernel_main:
     test    eax, eax
     jnz     .do_reboot
 
+    ; /reload — receive a new kernel over COM1, keep the model in RAM
+    mov     rdi, r12
+    lea     rsi, [rel cmd_reload]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_reload
+
     ; /clear, /new, /reset — reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
@@ -392,6 +410,10 @@ kernel_main:
     mov     rdi, r12
     xor     esi, esi
     call    run_inference
+    jmp     .repl_loop
+
+.do_reload:
+    call    hr_reload                   ; returns only if the image was rejected
     jmp     .repl_loop
 
 .do_reboot:
@@ -1428,7 +1450,8 @@ ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
-                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
+                db "/reload takes a new kernel over COM1 and keeps the model in RAM", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
@@ -1459,6 +1482,7 @@ bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
 
 cmd_halt:       db "/halt", 0
 cmd_reboot:     db "/reboot", 0
+cmd_reload:     db "/reload", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0

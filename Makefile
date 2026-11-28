@@ -48,6 +48,10 @@ OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+# Optional build tag shown as "Build : <id>" under the boot banner, e.g.
+#   make os BUILD_ID=$$(git rev-parse --short HEAD)
+BUILD_ID   ?=
+OS_ID_STAMP := $(OS_BUILD)/.build_id
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
@@ -55,6 +59,7 @@ OS_OBJS := \
 	$(OS_BUILD)/drivers.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
+	$(OS_BUILD)/hotreload.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
@@ -76,7 +81,9 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+FORCE:
+
+.PHONY: FORCE all inference test-math check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -115,6 +122,13 @@ check: $(TARGET)
 # --- Phase 2 Targets ---
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
+
+# Rebuild hotreload.o whenever BUILD_ID changes
+$(OS_ID_STAMP): FORCE | $(OS_BUILD)
+	@echo '$(BUILD_ID)' | cmp -s - $@ || echo '$(BUILD_ID)' > $@
+
+$(OS_BUILD)/hotreload.o: $(P2_DIR)/hotreload.asm $(P2_DIR)/os_constants.inc $(OS_ID_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $(if $(BUILD_ID),-DBUILD_ID='"$(BUILD_ID)"') $< -o $@
 
 $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@

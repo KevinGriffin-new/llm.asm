@@ -158,6 +158,7 @@ Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneousl
 | `/halt` or `/quit` | Trigger clean ACPI S5 poweroff |
 | `/reboot` | Hard reset: `0xCF9 <- 0x02, 0x06, 0x0E` first, then 8042 pulse if present (skipped if port `0x64` reads `0xFF` or stays full), then triple fault. Serial markers: `rst:cf9`, `rst:kbc`, `rst:tf`. |
 | `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |
+| `/reload` | Serial hot reload: receive a new kernel over COM1 (`scripts/send_kernel.py`), verify it, and jump to it with the model left in RAM (see below) |
 | `/help` | Show available console commands |
 
 ### Multiboot Kernel Cmdline Options
@@ -178,6 +179,56 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `seed=N` | `42` | PRNG seed |
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
+
+### Serial Hot Reload (`/reload`)
+
+Iterating on the kernel on real hardware no longer needs a USB re-flash and a
+model reload. From any machine wired to COM1:
+
+```bash
+pip install pyserial
+make os BUILD_ID=$(git rev-parse --short HEAD)        # optional banner tag
+scripts/send_kernel.py --port /dev/cu.usbserial-XXXX build/asm-llm-os.elf
+```
+
+The script waits for `asm-llm> `, types `/reload`, streams the image and
+prints the new kernel's banner, which ends with
+`[reload] hot-reload #N: handoff->ready X ms, model kept in RAM @ 0x...`.
+The kernel that is running must already have `/reload`, so flash a kernel from
+this tree once; after that every kernel can be sent over serial.
+
+How it works (`hotreload.asm`):
+
+- **Image:** `send_kernel.py` flattens the ELF's `PT_LOAD` segments into one
+  image (load address `0x00100000`, 32-bit Multiboot entry, ~28 KiB) and sends
+  `core_end`, the highest byte the kernel uses including `.bss`.
+- **Protocol:** a 32-byte header (`HRK1`, version, load, entry, length,
+  core_end, image CRC32, header CRC32), then 4 KiB blocks
+  (`seq, len, payload, CRC32`). The kernel answers each block with
+  `HR:OK n` or `HR:NAK n` (the script resends that block), so the polled UART
+  never overruns and no RTS/CTS or XON/XOFF is needed. ~2.5 s at 115200.
+- **Checks:** header CRC, sane layout, `core_end` must stay below the model,
+  every block's CRC, the whole-image CRC and a valid Multiboot header. Any
+  failure prints `HR:NAK ...`/`HR:FAIL ...` and returns to the prompt with the
+  old kernel untouched (the image is staged in free arena RAM). Ctrl-C aborts
+  while it waits for the header; it gives up after 30 s.
+- **Handoff:** the old kernel writes a synthetic Multiboot 1 info block at
+  `0x7000` (saved memory map and cmdline, one module = the `.asmbin` already in
+  RAM, boot loader name `asm-llm-os hot-reload`), parks the APs and sends them an
+  INIT IPI (back to wait-for-SIPI, as at power-on), then jumps to a trampoline
+  at `0x6000` that leaves long mode, copies the image over `0x00100000`,
+  zeroes the rest up to `core_end` and enters `_start` with
+  `EAX=0x2BADB002, EBX=0x7000`. The new kernel boots exactly as from GRUB:
+  new page tables, GDT/IDT, SMP bring-up, a fresh arena and KV-cache; only
+  the model bytes are reused. A batch `prompt=` cmdline is not re-run.
+- **Growth room:** `linker.ld` ends with a 1 MiB `PF_R`-only, no-file-bytes
+  segment, so bootloaders place the model 1 MiB higher; a reloaded kernel can be
+  up to 1 MiB larger (code + `.bss`) than the one booted from USB. A kernel that
+  does not fit is refused with `HR:NAK new kernel would overlap the model`.
+
+`scripts/test_hot_reload.py` boots a kernel in QEMU and checks a rejected
+corrupt image, a NAKed-and-resent block, two reloads in a row, an unchanged
+model address and identical generated text; CI runs it under KVM.
 
 ---
 
