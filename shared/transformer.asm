@@ -37,6 +37,10 @@ extern vec_add_avx2
 
 extern matmul_set_fp16
 extern dequant_row_q8_0
+%if FAST_Q8
+extern dequant_row_q4_0
+extern matmul_set_wq4
+%endif
 extern dot_f32_avx2
 extern saxpy_f32_avx2
 
@@ -54,6 +58,29 @@ global transformer_forward
 %if FAST_Q8
 global gqa_attn_range
 %endif
+
+; Select the weight type (Q4_0 / Q8_0) of the next layer matmul from CTX_Q4_LAYERS
+%macro SET_WQ4 1
+%if FAST_Q8
+    mov     edi, [rbx + CTX_Q4_LAYERS]
+    and     edi, %1
+    call    matmul_set_wq4
+%endif
+%endmacro
+
+; %1 = dst (not rcx/rdx) = row_stride(K = %2) for projection group %3 (Q4C_*)
+; Clobbers rcx, rdx. Needs rbx = g_ctx.
+%macro ROW_STRIDE 3
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     %1, %2
+    mov     rdx, %1
+    shr     rdx, cl
+    xor     ecx, ecx
+    test    dword [rbx + CTX_Q4_LAYERS], %3
+    setnz   cl
+    shr     %1, cl
+    add     %1, rdx
+%endmacro
 
 ; Helper macro: align reg up to 64 bytes
 %macro ALIGN64 1
@@ -111,15 +138,60 @@ model_init:
     js      .err_mmap
 %endif
 
-    ; Verify header magic and version (v1 fp32 scales or v2 fp16 scales)
+    ; Verify header magic and version:
+    ;   v1 = Q8_0 + fp32 scales, v2 = Q8_0 + fp16 scales,
+    ;   v3 = v2 + Q4_0 tensors (HDR_FLAG_Q4_LAYERS / HDR_FLAG_Q4_EMBED; FAST_Q8=1 only)
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr
+    xor     r8d, r8d                    ; q4_layers = 0
+    xor     r9d, r9d                    ; q4_embed  = 0
     mov     eax, [r15 + HDR_VERSION]
     cmp     eax, ASMBIN_VERSION
     je      .ver_ok
     cmp     eax, ASMBIN_VERSION_V2
+    je      .ver_ok
+%if FAST_Q8
+    cmp     eax, ASMBIN_VERSION_V3
     jne     .err_bad_hdr
+    mov     edx, [r15 + HDR_FLAGS]
+    test    edx, HDR_FLAG_FP16_SCALES
+    jz      .err_bad_hdr                ; Q4_0 always uses fp16 block scales
+    test    edx, HDR_FLAG_Q4_EMBED
+    setnz   r9b
+    test    edx, HDR_FLAG_Q4_LAYERS
+    jz      .ver_ok
+    mov     ecx, [r15 + HDR_Q4_MASK]    ; per-projection Q4_0 mask (q,k,v,o,gate,up,down)
+    and     ecx, 0x7F
+    jnz     .q4_mask_ok
+    mov     ecx, 0x7F                   ; 0 = all seven
+.q4_mask_ok:
+    mov     r10d, ecx
+    and     r10d, 0x07                  ; q|k|v run as one fused matmul: all or none
+    jz      .q4_o
+    cmp     r10d, 0x07
+    jne     .err_bad_hdr
+    or      r8d, Q4C_QKV
+.q4_o:
+    test    ecx, 0x08
+    jz      .q4_gu
+    or      r8d, Q4C_O
+.q4_gu:
+    mov     r10d, ecx
+    and     r10d, 0x30                  ; gate|up fused as well
+    jz      .q4_down
+    cmp     r10d, 0x30
+    jne     .err_bad_hdr
+    or      r8d, Q4C_GU
+.q4_down:
+    test    ecx, 0x40
+    jz      .ver_ok
+    or      r8d, Q4C_DOWN
+%else
+    jmp     .err_bad_hdr                ; legacy FP32-activation path has no Q4_0 kernel
+%endif
 .ver_ok:
+    mov     [rbx + CTX_Q4_LAYERS], r8d
+    mov     [rbx + CTX_Q4_EMBED], r9d
     xor     ecx, ecx
     test    dword [r15 + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     setnz   cl
@@ -133,6 +205,10 @@ model_init:
     mov     [rbx + CTX_SCALE_SHIFT], edx
     mov     edi, ecx
     call    matmul_set_fp16
+%if FAST_Q8
+    xor     edi, edi
+    call    matmul_set_wq4              ; until transformer_forward selects per tensor
+%endif
 
     mov     [rbx + CTX_MMAP_BASE], r15
     mov     [rbx + CTX_MMAP_SIZE], r14
@@ -416,16 +492,28 @@ transformer_forward:
     mov     [rsp + 116], eax
 
     ; 1. Embedding lookup: dequantize row token_id of embed_tokens into buf_x
+    ;    emb_row_stride = (dim >> q4_embed) + (dim >> scale_shift)
     mov     rax, [rbx + CTX_DIM]
     mov     ecx, [rbx + CTX_SCALE_SHIFT]
     mov     rdx, rax
     shr     rdx, cl
-    add     rdx, rax                    ; emb_row_stride = dim + (dim >> scale_shift)
+    mov     ecx, [rbx + CTX_Q4_EMBED]
+    mov     r8, rax
+    shr     r8, cl
+    add     rdx, r8
     imul    rdi, rdx
     add     rdi, [rbx + CTX_EMB_PTR]
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, rax                    ; dim
+%if FAST_Q8
+    test    ecx, ecx
+    jz      .emb_q8
+    call    dequant_row_q4_0
+    jmp     .emb_done
+.emb_q8:
+%endif
     call    dequant_row_q8_0
+.emb_done:
 
     ; 2. Compute RoPE cos/sin tables ONCE for this position (reused by all 28 layers!)
     mov     rdi, [rbx + CTX_BUF_COS]
@@ -463,12 +551,9 @@ transformer_forward:
     shl     rcx, 2
     add     rax, rcx
 
-    ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r12, [rbx + CTX_DIM]
-    mov     r13, r12
-    shr     r13, cl
-    add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
+    ; row_stride(K) = (K >> q4) + (K >> scale_shift)
+    ;   [scale_shift 3 for v1 fp32, 4 for fp16; q4 = 1 if that projection group is Q4_0]
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_QKV   ; 1152 v1 / 1088 v2 / 576 Q4_0 (0.6B)
 
     ALIGN64 rax
     mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
@@ -488,16 +573,13 @@ transformer_forward:
 
     ALIGN64 rax
     mov     [rsp + 80], rax             ; o_proj [dim, q_dim]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r13, [rbx + CTX_Q_DIM]
-    mov     rdx, r13
-    shr     rdx, cl
-    add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
+    ROW_STRIDE r13, [rbx + CTX_Q_DIM], Q4C_O   ; 2304 v1 / 2176 v2 / 1152 Q4_0
     imul    r13, [rbx + CTX_DIM]
     add     rax, r13
 
     ALIGN64 rax
     mov     [rsp + 88], rax             ; gate_proj [hidden_dim, dim]
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_GU
     mov     rcx, [rbx + CTX_HIDDEN_DIM]
     imul    rcx, r12
     add     rax, rcx
@@ -518,6 +600,7 @@ transformer_forward:
     call    rmsnorm_avx2
 
     ; --- 3b. Fused Q + K + V projection in ONE parallel matmul (zero padding between q/k/v!) ---
+    SET_WQ4 Q4C_QKV
     mov     rdi, [rsp + 56]             ; q_proj (contiguous with k_proj, v_proj)
     mov     rsi, [rbx + CTX_BUF_XB]
     mov     rdx, [rbx + CTX_BUF_Q]      ; buf_q (contiguous with buf_k, buf_v)
@@ -754,6 +837,7 @@ transformer_forward:
 
 .att_done:
     ; --- 3g. Output projection + residual: buf_x += o_proj @ buf_att_out ---
+    SET_WQ4 Q4C_O
     mov     rdi, [rsp + 80]             ; o_proj
     mov     rsi, [rbx + CTX_BUF_ATT_OUT]
     mov     rdx, [rbx + CTX_BUF_XB]
@@ -775,6 +859,7 @@ transformer_forward:
     call    rmsnorm_avx2
 
     ; Fused gate_proj + up_proj in ONE parallel matmul (contiguous in weights & arena!)
+    SET_WQ4 Q4C_GU
     mov     rdi, [rsp + 88]             ; gate_proj (contiguous with up_proj)
     mov     rsi, [rbx + CTX_BUF_XB]
     mov     rdx, [rbx + CTX_BUF_GATE]   ; buf_gate (contiguous with buf_up)
@@ -790,6 +875,7 @@ transformer_forward:
     call    silu_mul_avx2
 
     ; down_proj + residual
+    SET_WQ4 Q4C_DOWN
     mov     rdi, [rsp + 104]            ; down_proj
     mov     rsi, [rbx + CTX_BUF_GATE]
     mov     rdx, [rbx + CTX_BUF_XB]
@@ -817,6 +903,10 @@ transformer_forward:
     vmovss  xmm0, [rbx + CTX_RMS_EPS]
     call    rmsnorm_avx2
 
+%if FAST_Q8
+    mov     edi, [rbx + CTX_Q4_EMBED]   ; LM head uses the embedding weight type
+    call    matmul_set_wq4
+%endif
     mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
     mov     rsi, [rbx + CTX_BUF_X]
     mov     rdx, [rbx + CTX_BUF_LOGITS]

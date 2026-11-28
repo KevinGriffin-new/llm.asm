@@ -24,6 +24,7 @@ AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_Q4 := $(BUILD)/test_q4
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -40,6 +41,12 @@ TEST_OBJS := \
 	$(BUILD)/math.o \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
+
+TEST_Q4_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q4.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -83,7 +90,7 @@ TRAIN_OBJS := \
 
 FORCE:
 
-.PHONY: FORCE all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: FORCE all inference test-math test-q4 check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -112,6 +119,15 @@ $(TARGET): $(P1_OBJS)
 
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
+
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q4): $(TEST_Q4_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+test-q4: $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4)
 
 check: $(TARGET)
 	ls -la $(TARGET)
