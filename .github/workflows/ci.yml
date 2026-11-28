@@ -62,7 +62,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm qemu-system-x86 python3-numpy \
+            nasm qemu-system-x86 python3-numpy python3-serial \
             grub-common grub-pc-bin xorriso mtools
 
       - name: Build the OS kernel
@@ -127,6 +127,20 @@ jobs:
           python3 scripts/test_qemu_boot.py banner --accel kvm \
             --iso build/asm-llm-os.iso --ram "$RAM" --expect-model "$EXPECT_MODEL" \
             --log "build/ci-logs/iso-banner-$SIZE.log"
+
+      - name: Hot-reload test (/reload over serial, model stays in RAM)
+        if: matrix.size == '0.6b'
+        run: |
+          # Kernel A is the one booted from QEMU; B and C differ only in their
+          # banner build tag. The test also feeds a corrupted image and a
+          # corrupted block, and checks the old kernel keeps working.
+          make os BUILD=build-hr-b BUILD_ID=ci-reload-b
+          make os BUILD=build-hr-c BUILD_ID=ci-reload-c
+          python3 scripts/test_hot_reload.py --accel kvm --model "$MODEL" --ram "$RAM" \
+            --kernel-a build/asm-llm-os.elf \
+            --kernel-b build-hr-b/asm-llm-os.elf --build-b ci-reload-b \
+            --kernel-c build-hr-c/asm-llm-os.elf --build-c ci-reload-c \
+            --log "build/ci-logs/hot-reload-$SIZE.log"
 
       - name: Upload serial logs
         if: always()
