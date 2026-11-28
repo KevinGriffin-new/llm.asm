@@ -35,6 +35,8 @@ extern console_readline
 extern timer_init
 extern timer_ns
 extern qemu_shutdown
+extern machine_reboot
+extern check_reboot_key
 
 extern mem_init
 extern smp_init
@@ -165,7 +167,7 @@ kernel_main:
     call    smp_init
     mov     [rel g_active_cores], rax
 
-    ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
+    ; 5. Bind Qwen3 model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
     mov     rdx, [rel opt_ctx_len]      ; max_seq_override
@@ -284,6 +286,13 @@ kernel_main:
     test    eax, eax
     jnz     .do_halt
 
+    ; /reboot — hard reset (KBC -> 0xCF9 -> triple fault)
+    mov     rdi, r12
+    lea     rsi, [rel cmd_reboot]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_reboot
+
     ; /clear, /new, /reset — reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
@@ -385,6 +394,14 @@ kernel_main:
     call    run_inference
     jmp     .repl_loop
 
+.do_reboot:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_reboot]
+    call    write_cstr
+    call    machine_reboot
+
 .do_halt:
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
@@ -423,7 +440,7 @@ kernel_main:
 
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
-; Exact same Qwen3-0.6B BPE + prefill + streaming decode loop as Phase 1!
+; Exact same Qwen3 BPE + prefill + streaming decode loop as Phase 1!
 ; ============================================================================
 run_inference:
     push    rbx
@@ -491,6 +508,7 @@ run_inference:
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
 .prefill_lp:
+    call    check_reboot_key            ; Ctrl-R / BREAK works mid-prefill
     cmp     rbx, r12
     jae     .prefill_done
     mov     edi, [r14 + rbx*4]
@@ -527,6 +545,7 @@ run_inference:
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
 .decode_lp:
+    call    check_reboot_key            ; Ctrl-R / BREAK works mid-generation
     cmp     r15, rbx
     jae     .decode_done
     cmp     r14, [rbp + CTX_EOS_1]
@@ -821,7 +840,11 @@ print_boot_banner:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
     mov     edi, 1
-    lea     rsi, [rel ban_title]
+    lea     rsi, [rel ban_title_pre]
+    call    write_cstr
+    call    print_model_name
+    mov     edi, 1
+    lea     rsi, [rel ban_title_post]
     call    write_cstr
 
     mov     dil, VGA_ATTR_CYAN
@@ -915,8 +938,9 @@ print_boot_banner:
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
+    call    print_model_name
     mov     edi, 1
-    lea     rsi, [rel ban_qwen]
+    lea     rsi, [rel ban_q8]
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -931,6 +955,13 @@ print_boot_banner:
     call    write_hex64_raw
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_lyr]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
+    mov     rsi, [rax + CTX_N_LAYERS]
+    call    write_u64
     mov     edi, 1
     lea     rsi, [rel ban_mod_ctx]
     call    write_cstr
@@ -950,6 +981,93 @@ print_boot_banner:
 
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; print_model_name — emit "Qwen3-<size>B" from the loaded .asmbin header.
+; .asmbin has no GGUF general.name / general.size_label, so the size label is
+; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
+; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
+; ----------------------------------------------------------------------------
+print_model_name:
+    push    rbx
+    push    r12
+    sub     rsp, 8                      ; 16-byte align + 3-byte print buf
+
+    lea     rbx, [rel g_ctx]
+
+    ; P_emb = vocab * dim (tied: no separate LM head)
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    imul    rax, [rbx + CTX_DIM]
+
+    ; per layer: Q+O + K+V + SwiGLU + 2x RMSNorm + q_norm/k_norm
+    mov     rcx, [rbx + CTX_DIM]
+    imul    rcx, [rbx + CTX_Q_DIM]
+    add     rcx, rcx                    ; Q proj + O proj
+
+    mov     rdx, [rbx + CTX_DIM]
+    imul    rdx, [rbx + CTX_KV_DIM]
+    add     rdx, rdx                    ; K proj + V proj
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_DIM]
+    imul    rdx, [rbx + CTX_HIDDEN_DIM]
+    lea     rdx, [rdx + rdx*2]          ; 3 * dim * hidden (gate/up/down)
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_DIM]
+    add     rdx, rdx                    ; attn + mlp RMSNorm
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    add     rdx, rdx                    ; q_norm + k_norm
+    add     rcx, rdx
+
+    imul    rcx, [rbx + CTX_N_LAYERS]
+    add     rax, rcx
+    add     rax, [rbx + CTX_DIM]        ; final RMSNorm
+
+    ; tenths of a billion, rounded: (P + 50_000_000) / 100_000_000
+    mov     rcx, 100000000
+    add     rax, 50000000
+    xor     edx, edx
+    div     rcx
+    mov     r12, rax                    ; tenths
+
+    mov     edi, 1
+    lea     rsi, [rel ban_qwen3]
+    call    write_cstr
+
+    mov     rax, r12
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx                         ; rax = integer B, edx = tenths digit
+    mov     r12d, edx
+
+    mov     edi, 1
+    mov     rsi, rax
+    call    write_u64
+
+    test    r12d, r12d
+    jz      .unit
+    mov     byte [rsp], '.'
+    mov     eax, r12d
+    add     al, '0'
+    mov     [rsp + 1], al
+    mov     byte [rsp + 2], 0
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+.unit:
+    mov     byte [rsp], 'B'
+    mov     byte [rsp + 1], 0
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+
+    add     rsp, 8
+    pop     r12
     pop     rbx
     ret
 
@@ -1291,7 +1409,8 @@ d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
 
 ban_line:       db "==============================================================================", 10, 0
-ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3-0.6B in 100% Pure x86-64 Assembly", 10, 0
+ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
+ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
@@ -1301,18 +1420,22 @@ ban_ram:        db "  RAM   : ", 0
 ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
-ban_qwen:       db "Qwen3-0.6B Q8_0 (", 0
+ban_qwen3:      db "Qwen3-", 0
+ban_q8:         db " Q8_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
-ban_mod_ctx:    db ", 28L, ctx=", 0
+ban_mod_lyr:    db ", ", 0
+ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
+msg_reboot:     db "Rebooting...", 10, 0
 
 msg_nl:         db 10, 0
 msg_comma:      db ","
@@ -1335,6 +1458,7 @@ def_cpu_brand:  db "x86-64 Processor", 0
 bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
 
 cmd_halt:       db "/halt", 0
+cmd_reboot:     db "/reboot", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0

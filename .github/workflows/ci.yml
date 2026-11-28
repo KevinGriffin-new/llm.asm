@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_1_7b:
+        description: "Also run the Qwen3-1.7B smoke test (downloads ~4 GB, converts to a 1.8 GB .asmbin)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Pure toolchain check: every phase assembles and links. No model needed.
+  build:
+    name: build (all phases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils file
+      - name: make all
+        run: make all
+      - name: make check-all
+        run: make check-all
+      - name: Kernel is a valid Multiboot 1 image
+        run: |
+          sudo apt-get install -y --no-install-recommends grub-common
+          grub-file --is-x86-multiboot build/asm-llm-os.elf
+          echo "multiboot header OK"
+
+  # Boot the bare-metal OS in QEMU with KVM and check the serial output.
+  # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.
+  smoke:
+    name: QEMU smoke (Qwen3-${{ matrix.size }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.size == '1.7b' && 60 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(inputs.run_1_7b && '["0.6b","1.7b"]' || '["0.6b"]') }}
+    env:
+      SIZE: ${{ matrix.size }}
+      EXPECT_MODEL: ${{ matrix.size == '1.7b' && 'Qwen3-1.7B' || 'Qwen3-0.6B' }}
+      RAM: ${{ matrix.size == '1.7b' && '4G' || '2G' }}
+      MODEL: models/qwen3-${{ matrix.size }}-q8_0.asmbin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm qemu-system-x86 python3-numpy \
+            grub-common grub-pc-bin xorriso mtools
+
+      - name: Build the OS kernel
+        run: make os
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Check CPU features (the kernel needs AVX2, FMA and F16C)
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          missing=0
+          for f in avx2 fma f16c; do
+            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then
+              echo "cpu flag $f: yes"
+            else
+              echo "::error::cpu flag $f: MISSING"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Restore converted model cache
+        id: model-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL }}
+          # The pinned HF revision + SHA-256 hashes live in ci_fetch_model.sh,
+          # so changing the model (or the converter) changes the key.
+          key: asmbin-${{ matrix.size }}-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py') }}
+
+      - name: Fetch Qwen3 from Hugging Face and convert to .asmbin
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}   # optional; anonymous download works
+        run: scripts/ci_fetch_model.sh "$SIZE"
+
+      - name: Banner test
+        run: |
+          mkdir -p build/ci-logs
+          python3 scripts/test_qemu_boot.py banner --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --log "build/ci-logs/banner-$SIZE.log"
+
+      - name: Generation test (batch prompt, 8 tokens)
+        run: |
+          python3 scripts/test_qemu_boot.py gen --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --expect-text assist --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-$SIZE.log"
+
+      - name: Build the GRUB ISO and boot it
+        if: matrix.size == '0.6b'
+        run: |
+          make os-iso MODEL="$MODEL"
+          python3 scripts/test_qemu_boot.py banner --accel kvm \
+            --iso build/asm-llm-os.iso --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --log "build/ci-logs/iso-banner-$SIZE.log"
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-${{ matrix.size }}
+          path: build/ci-logs/
+          if-no-files-found: ignore
