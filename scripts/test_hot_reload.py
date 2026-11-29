@@ -26,7 +26,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from send_kernel import Link, hot_reload  # noqa: E402
 
-MODEL_RE = re.compile(rb"Model\s*:\s*(Qwen3-[0-9.]+B) Q8_0 \((\d+) MiB @ (0x[0-9a-fA-F]+)")
+MODEL_RE = re.compile(rb"Model\s*:\s*(Qwen3-[0-9.]+B) Q(?:8_0|4_0|4_K)(?:-all|-mix)? \((\d+) MiB @ (0x[0-9a-fA-F]+)")
 DECODE_RE = re.compile(rb"\[asm-llm-os\] decode\s*:\s*(\d+) tok in ([0-9.]+) ms \(([0-9.]+) tok/s")
 
 
@@ -84,14 +84,18 @@ def main():
     t_start = time.time()
     q = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     link = None
-    for _ in range(100):
+    for _ in range(300):  # up to ~60 s: a loaded host (or TCG) can be slow to open the socket
         try:
             link = Link(f"socket://127.0.0.1:{port}", 115200)
             break
         except Exception:  # noqa: BLE001
-            time.sleep(0.1)
+            if q.poll() is not None:
+                break
+            time.sleep(0.2)
     if link is None:
         print("error: cannot connect to QEMU serial", file=sys.stderr)
+        if q.poll() is not None:
+            print(q.stderr.read().decode(errors="replace"), file=sys.stderr)
         q.kill()
         return 2
 

@@ -4,7 +4,8 @@
 # Face (pinned revision, SHA-256 verified) and convert it to a Q8_0 .asmbin
 # with this repo's own exporter (scripts/export_weights.py).
 #
-# usage: scripts/ci_fetch_model.sh 0.6b|1.7b [q8_0|q4_0 ...]   (default: q8_0)
+# usage: scripts/ci_fetch_model.sh 0.6b|1.7b [q8_0|q4_0|q4_k ...]   (default: q8_0)
+# Q4 models use the committed importance matrix scripts/imatrix/qwen3-<size>.npz.
 #
 # The exporter consumes BF16 safetensors + tokenizer.json + config.json (not
 # GGUF), so the official Qwen/Qwen3-* repos are used. Output:
@@ -80,8 +81,9 @@ for q in "${QUANTS[@]}"; do
     OUT="models/qwen3-${SIZE}-${q}.asmbin"
     case "$q" in
       q8_0) python3 scripts/export_weights.py --model-dir "$DIR" --out "$OUT" --scale-dtype fp16 ;;
-      q4_0) python3 scripts/export_weights.py --model-dir "$DIR" --out "$OUT" --scale-dtype fp16 --quant q4_0 ;;
-      *) echo "unknown quant: $q (want q8_0 or q4_0)" >&2; exit 2 ;;
+      q4_0|q4_k) python3 scripts/export_weights.py --model-dir "$DIR" --out "$OUT" --scale-dtype fp16 \
+                   --quant "$q" --imatrix "scripts/imatrix/qwen3-${SIZE}.npz" ;;
+      *) echo "unknown quant: $q (want q8_0, q4_0 or q4_k)" >&2; exit 2 ;;
     esac
     ls -l "$OUT"
     sha256sum "$OUT"

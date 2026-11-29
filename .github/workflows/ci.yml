@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       run_1_7b:
-        description: "Also run the Qwen3-1.7B smoke tests, Q8_0 and Q4_0 (downloads ~4 GB per job)"
+        description: "Also run the Qwen3-1.7B smoke tests and bench, Q8_0 / Q4_0 / Q4_K (downloads ~4 GB per job)"
         type: boolean
         default: false
 
@@ -56,12 +56,14 @@ jobs:
       fail-fast: false
       matrix:
         size: ${{ fromJSON(inputs.run_1_7b && '["0.6b","1.7b"]' || '["0.6b"]') }}
-        quant: [q8_0, q4_0]
+        quant: [q8_0, q4_0, q4_k]
     env:
       SIZE: ${{ matrix.size }}
       QUANT: ${{ matrix.quant }}
       EXPECT_MODEL: ${{ matrix.size == '1.7b' && 'Qwen3-1.7B' || 'Qwen3-0.6B' }}
-      EXPECT_QUANT: ${{ matrix.quant == 'q4_0' && 'Q4_0' || 'Q8_0' }}
+      EXPECT_QUANT: ${{ matrix.quant == 'q4_0' && 'Q4_0' || matrix.quant == 'q4_k' && 'Q4_K' || 'Q8_0' }}
+      # Q8_0 must give the reference greeting; lossy Q4 quants only a sane reply
+      REPLY_CHECK: ${{ matrix.quant == 'q8_0' && '--expect-text assist' || '--sane-reply' }}
       RAM: ${{ matrix.size == '1.7b' && '4G' || '2G' }}
       MODEL: models/qwen3-${{ matrix.size }}-${{ matrix.quant }}.asmbin
     steps:
@@ -107,7 +109,7 @@ jobs:
           path: ${{ env.MODEL }}
           # The pinned HF revision + SHA-256 hashes live in ci_fetch_model.sh,
           # so changing the model (or the converter) changes the key.
-          key: asmbin-${{ matrix.size }}-${{ matrix.quant }}-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py') }}
+          key: asmbin-${{ matrix.size }}-${{ matrix.quant }}-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
 
       - name: Fetch Qwen3 from Hugging Face and convert to .asmbin
         if: steps.model-cache.outputs.cache-hit != 'true'
@@ -128,7 +130,7 @@ jobs:
           python3 scripts/test_qemu_boot.py gen --accel kvm \
             --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
             --expect-quant "$EXPECT_QUANT" \
-            --expect-text assist --max-tokens 8 --min-decode-toks 1.0 \
+            $REPLY_CHECK --max-tokens 8 --min-decode-toks 1.0 \
             --log "build/ci-logs/gen-$SIZE-$QUANT.log"
 
       - name: Build the GRUB ISO and boot it
@@ -161,11 +163,12 @@ jobs:
           path: build/ci-logs/
           if-no-files-found: ignore
 
-  # Q8_0 vs Q4_0 speed on ONE runner (runner CPUs differ between jobs, so tok/s
+  # Q8_0 vs Q4_0 vs Q4_K speed on ONE runner (runner CPUs differ between jobs, so tok/s
   # is only comparable within a job). Reuses the models cached by the smoke jobs.
   bench:
-    name: QEMU/KVM bench (Qwen3-${{ matrix.size }} Q8_0 vs Q4_0)
+    name: QEMU/KVM bench (Qwen3-${{ matrix.size }} Q8_0 vs Q4_0 vs Q4_K)
     needs: smoke
+    if: ${{ !cancelled() }}   # still bench when a smoke check failed
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.size == '1.7b' && 60 || 30 }}
     strategy:
@@ -200,29 +203,38 @@ jobs:
         uses: actions/cache@v6
         with:
           path: models/qwen3-${{ matrix.size }}-q8_0.asmbin
-          key: asmbin-${{ matrix.size }}-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py') }}
+          key: asmbin-${{ matrix.size }}-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
 
       - name: Restore Q4_0 model
         id: cache-q4
         uses: actions/cache@v6
         with:
           path: models/qwen3-${{ matrix.size }}-q4_0.asmbin
-          key: asmbin-${{ matrix.size }}-q4_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py') }}
+          key: asmbin-${{ matrix.size }}-q4_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Restore Q4_K model
+        id: cache-q4k
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-${{ matrix.size }}-q4_k.asmbin
+          key: asmbin-${{ matrix.size }}-q4_k-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
 
       - name: Fetch and convert whatever the cache did not have
-        if: steps.cache-q8.outputs.cache-hit != 'true' || steps.cache-q4.outputs.cache-hit != 'true'
+        if: steps.cache-q8.outputs.cache-hit != 'true' || steps.cache-q4.outputs.cache-hit != 'true' || steps.cache-q4k.outputs.cache-hit != 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           q=()
           [[ -f models/qwen3-$SIZE-q8_0.asmbin ]] || q+=(q8_0)
           [[ -f models/qwen3-$SIZE-q4_0.asmbin ]] || q+=(q4_0)
+          [[ -f models/qwen3-$SIZE-q4_k.asmbin ]] || q+=(q4_k)
           scripts/ci_fetch_model.sh "$SIZE" "${q[@]}"
 
-      - name: Bench Q8_0 vs Q4_0 (3 rounds, 64 decode tokens)
+      - name: Bench Q8_0 vs Q4_0 vs Q4_K (3 rounds, 64 decode tokens)
         run: |
           python3 scripts/ci_bench.py --ram "$RAM" --rounds 3 --max-tokens 64 \
-            --models models/qwen3-$SIZE-q8_0.asmbin models/qwen3-$SIZE-q4_0.asmbin
+            --models models/qwen3-$SIZE-q8_0.asmbin models/qwen3-$SIZE-q4_0.asmbin \
+                     models/qwen3-$SIZE-q4_k.asmbin
 
       - name: Upload serial logs
         if: always()
