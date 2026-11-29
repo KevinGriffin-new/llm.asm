@@ -1,0 +1,41 @@
+The Industrial Revolution began in Britain in the late eighteenth century and spread to Europe and North America over the following decades. Steam engines, mechanized textile mills, and new methods of producing iron transformed how goods were made. Cities grew rapidly as people moved from farms to factories, and living conditions for many workers were harsh. Over time, reforms limited child labor, shortened the working day, and improved public health.
+
+Photosynthesis is the process by which green plants, algae, and some bacteria convert light energy into chemical energy. In the chloroplasts, chlorophyll absorbs mostly blue and red light. Water molecules are split, releasing oxygen, and the energy captured is used to turn carbon dioxide into sugars. These sugars feed the plant and, directly or indirectly, almost every other living thing on Earth.
+
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct node {
+    int value;
+    struct node *next;
+} node_t;
+
+static node_t *push(node_t *head, int value) {
+    node_t *n = malloc(sizeof *n);
+    if (!n) { perror("malloc"); exit(1); }
+    n->value = value;
+    n->next = head;
+    return n;
+}
+
+int main(void) {
+    node_t *list = NULL;
+    for (int i = 0; i < 10; i++) list = push(list, i * i);
+    for (node_t *p = list; p; p = p->next) printf("%d ", p->value);
+    putchar('\n');
+    return 0;
+}
+
+To solve the equation 3x + 7 = 22, subtract 7 from both sides to get 3x = 15, then divide by 3 to find x = 5. Check: 3 * 5 + 7 = 15 + 7 = 22. For a quadratic such as x^2 - 5x + 6 = 0, factor it as (x - 2)(x - 3) = 0, so the solutions are x = 2 and x = 3.
+
+Meeting notes, Tuesday: The team agreed to move the release to the second week of March. Priya will finish the migration scripts, Tom will update the documentation, and the QA group will run the full regression suite on Friday. Open question: whether to keep supporting the old configuration format for one more version.
+
+SELECT customer_id, COUNT(*) AS orders, SUM(total) AS revenue
+FROM orders
+WHERE created_at >= DATE '2024-01-01'
+GROUP BY customer_id
+HAVING COUNT(*) > 3
+ORDER BY revenue DESC
+LIMIT 20;
+
+Mount Everest, at 8,849 metres above sea level, is the highest mountain on Earth. It lies on the border between Nepal and the Tibet Autonomous Region of China. The first confirmed ascent was made in 1953 by Edmund Hillary and Tenzing Norgay. Today hundreds of climbers attempt the summit each spring, when a short window of calmer weather opens before the monsoon.

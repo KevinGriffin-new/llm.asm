@@ -31,13 +31,36 @@ import export_weights as ew  # noqa: E402
 
 
 # ---------------------------------------------------------------- reference
+def _fq_q8(w, name=None):
+    M, K = w.shape
+    b = np.frombuffer(ew.quantize_matrix_q8_0_row_split(w), np.uint8).reshape(M, K + K // 16)
+    d = b[:, K:].copy().view("<f2").astype(np.float32)
+    return (b[:, :K].view(np.int8).astype(np.float32).reshape(M, K // 32, 32) * d[:, :, None]).reshape(M, K)
+
+
+def _fq_q4(w, name=None):
+    M, K = w.shape
+    return ew.dequantize_q4_0_rows(ew.quantize_matrix_q4_0_row_split(w), M, K)
+
+
 class Bf16Ref:
-    def __init__(self, model_dir):
+    """FP32 forward pass from BF16 weights. fake_quant='q4_0' / 'q8_0' replaces the 7
+    projections by their quantize-dequantize image (embedding then Q8_0), so the
+    asm engine can be checked against exactly the weights it runs."""
+
+    def __init__(self, model_dir, fake_quant=None):
+        self.fq = {"q4_0": _fq_q4, "q8_0": _fq_q8, None: None}[fake_quant]
+        self.stats = None  # dict -> accumulate sum(x^2) per input channel of every projection group
         with open(os.path.join(model_dir, "config.json")) as f:
             self.cfg = json.load(f)
         self.path = os.path.join(model_dir, "model.safetensors")
         self.hdr, self.off = ew.load_safetensors_header(self.path)
         self.mm = np.memmap(self.path, dtype=np.uint8, mode="r")
+
+    def _acc(self, key, x):
+        if self.stats is not None:
+            x = x.astype(np.float64)
+            self.stats[key] = self.stats.get(key, 0.0) + np.sum(x * x, axis=0)
 
     def t(self, name):
         meta = self.hdr[name]
@@ -57,6 +80,8 @@ class Bf16Ref:
         N = len(tokens)
         emb = self.t("model.embed_tokens.weight")
         h = self.f32(emb[np.asarray(tokens)])  # [N, D]
+        if self.fq:
+            h = _fq_q8(h)
 
         def rms(x, w):
             return (x / np.sqrt(np.mean(x.astype(np.float64) ** 2, axis=-1, keepdims=True) + eps)).astype(np.float32) * w
@@ -72,8 +97,11 @@ class Bf16Ref:
         mask = np.triu(np.full((N, N), -np.inf, dtype=np.float32), 1)
         for l in range(c["num_hidden_layers"]):
             p = f"model.layers.{l}"
-            W = lambda n: self.f32(self.t(f"{p}.{n}.weight"))  # noqa: E731
+            def W(n, p=p):
+                w = self.f32(self.t(f"{p}.{n}.weight"))
+                return self.fq(w, f"{p}.{n}") if (self.fq and w.ndim == 2) else w
             xn = rms(h, W("input_layernorm"))
+            self._acc(f"{l}.qkv", xn)
             q = (xn @ W("self_attn.q_proj").T).reshape(N, H, hd)
             k = (xn @ W("self_attn.k_proj").T).reshape(N, KV, hd)
             v = (xn @ W("self_attn.v_proj").T).reshape(N, KV, hd)
@@ -86,16 +114,21 @@ class Bf16Ref:
                 s = np.exp(s - s.max(axis=1, keepdims=True))
                 s /= s.sum(axis=1, keepdims=True)
                 att[:, hh, :] = s @ v[:, hh // g, :]
+            self._acc(f"{l}.o", att.reshape(N, H * hd))
             h = h + att.reshape(N, H * hd) @ W("self_attn.o_proj").T
             xn = rms(h, W("post_attention_layernorm"))
+            self._acc(f"{l}.gate_up", xn)
             gt = xn @ W("mlp.gate_proj").T
             up = xn @ W("mlp.up_proj").T
-            h = h + ((gt / (1.0 + np.exp(-gt))) * up) @ W("mlp.down_proj").T
+            act = (gt / (1.0 + np.exp(-gt))) * up
+            self._acc(f"{l}.down", act)
+            h = h + act @ W("mlp.down_proj").T
         h = rms(h, self.f32(self.t("model.norm.weight")))
         V = emb.shape[0]
         out = np.empty((N, V), dtype=np.float32)
         for r in range(0, V, 16384):
-            out[:, r : r + 16384] = h @ self.f32(emb[r : r + 16384]).T
+            e = self.f32(emb[r : r + 16384])
+            out[:, r : r + 16384] = h @ (_fq_q8(e) if self.fq else e).T
         return out
 
 
@@ -134,10 +167,12 @@ def main():
     ap.add_argument("--bin", default="build/asm-llm")
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--json", help="write results here")
+    ap.add_argument("--ref-fake-quant", choices=["q4_0", "q8_0"],
+                    help="reference uses quantize-dequantized projections (kernel exactness check)")
     a = ap.parse_args()
 
     np.seterr(over="ignore")
-    ref = Bf16Ref(a.bf16_dir)
+    ref = Bf16Ref(a.bf16_dir, a.ref_fake_quant)
     vocab = ref.cfg["vocab_size"]
     names = ["bf16-ref"] + [os.path.basename(m) for m in a.models]
     tot = {n: {"nll": 0.0, "kl_ref": 0.0, "top1_ref": 0, "kl_first": 0.0, "top1_first": 0} for n in names}

@@ -42,6 +42,7 @@ FLAG_QK_NORM = 2
 FLAG_FP16_SCALES = 4
 FLAG_Q4_LAYERS = 8
 FLAG_Q4_EMBED = 16
+FLAG_Q4K = 32  # the Q4 layer projections use the Q4_K layout (embedding Q4 is always Q4_0)
 CHUNK_ELEMS = 1 << 22  # rows are quantized in chunks of ~4M weights (bounded RAM)
 HEADER_SIZE = 128
 TOK_HEADER_SIZE = 64
@@ -146,26 +147,37 @@ def _quantize_q8_0_rows(w: np.ndarray, scale_dtype: str = "fp16") -> bytes:
 Q4_SEARCH_T = (-8.0, -8.5, -8.25, -7.75, -7.5, -7.25, -7.0, 7.0, 7.25, 7.5, 6.75)
 
 
-def _quantize_q4_0_rows(w: np.ndarray, search: str) -> bytes:
+Q4_SEARCH_T_WIDE = tuple(-8.0 + 0.1 * k for k in range(-9, 10)) + (7.0, 7.25, 7.5, 6.75)
+
+
+def _quantize_q4_0_rows(w: np.ndarray, search: str, imp=None) -> bytes:
     M, K = w.shape
     nb = K // 32
     x = w.reshape(M, nb, 32).astype(np.float32, copy=False)
     idx = np.argmax(np.abs(x), axis=2)[:, :, None]
     m = np.take_along_axis(x, idx, axis=2)  # signed max-abs value per block [M, nb, 1]
     safe_m = np.where(m == 0.0, np.float32(1.0), m)
-    ts = (-8.0,) if search == "none" else Q4_SEARCH_T
+    if imp is not None:
+        # llama.cpp-style importance weights: imatrix[j] * sqrt(sigma2 + x^2)
+        sigma2 = np.mean(x * x, axis=(1, 2), keepdims=True)
+        wts = imp.reshape(1, nb, 32).astype(np.float32) * np.sqrt(sigma2 + x * x)
+        ts = Q4_SEARCH_T_WIDE
+    else:
+        wts = None
+        ts = (-8.0,) if search == "none" else Q4_SEARCH_T
     best_d = None
     best_score = None
     for t in ts:
         q = np.clip(np.rint(x * (np.float32(t) / safe_m)), -8, 7)
-        sxq = np.sum(x * q, axis=2)
-        sqq = np.sum(q * q, axis=2)
-        if search == "none":
+        wq = q if wts is None else wts * q
+        sxq = np.sum(x * wq, axis=2)
+        sqq = np.sum(q * wq, axis=2)
+        if search == "none" and wts is None:
             d = (m[:, :, 0] / np.float32(t)).astype(np.float32)
             score = np.zeros_like(d)
         else:
-            d = np.where(sqq > 0, sxq / np.maximum(sqq, 1.0), 0.0).astype(np.float32)
-            score = np.where(sqq > 0, sxq * sxq / np.maximum(sqq, 1.0), 0.0)
+            d = np.where(sqq > 0, sxq / np.where(sqq > 0, sqq, 1.0), 0.0).astype(np.float32)
+            score = np.where(sqq > 0, sxq * sxq / np.where(sqq > 0, sqq, 1.0), 0.0)
         if best_d is None:
             best_d, best_score = d, score
         else:
@@ -182,13 +194,17 @@ def _quantize_q4_0_rows(w: np.ndarray, search: str) -> bytes:
     return np.concatenate([packed, s_bytes], axis=1).tobytes()
 
 
-def quantize_matrix_q4_0_row_split(w: np.ndarray, search: str = "rmse") -> bytes:
-    """Quantize [M, K] float32 matrix into per-row split Q4_0 bytes (see module doc)."""
+def quantize_matrix_q4_0_row_split(w: np.ndarray, search: str = "rmse", imp=None) -> bytes:
+    """Quantize [M, K] float32 matrix into per-row split Q4_0 bytes (see module doc).
+    imp: optional [K] importance (mean x^2 of the input channel, from make_imatrix.py)."""
     assert w.ndim == 2
     M, K = w.shape
     assert K % 64 == 0, f"K={K} must be a multiple of 64 for Q4_0"
+    if imp is not None:
+        assert imp.shape == (K,), f"imatrix shape {imp.shape} != ({K},)"
+        imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
     rows = max(1, CHUNK_ELEMS // K)
-    out = b"".join(_quantize_q4_0_rows(w[r : r + rows], search) for r in range(0, M, rows))
+    out = b"".join(_quantize_q4_0_rows(w[r : r + rows], search, imp) for r in range(0, M, rows))
     assert len(out) == M * (K // 2 + K // 16)
     return out
 
@@ -202,6 +218,120 @@ def dequantize_q4_0_rows(buf: bytes, M: int, K: int) -> np.ndarray:
     hi = (packed >> 4).astype(np.int8) - 8
     q = np.stack([lo, hi], axis=2).reshape(M, K // 32, 32).astype(np.float32)
     return (q * d[:, :, None]).reshape(M, K)
+
+
+# ---------------------------------------------------------------------------
+# Q4_K (asm layout): 256-weight super-blocks of 8 x 32-weight sub-blocks,
+# asymmetric w = d*sc_j*q - dmin*m_j with q in [0, 15] and 6-bit sc_j / m_j.
+# Row: [K/2 packed nibbles, same 64-weight group order as Q4_0]
+#      [K/256 x 16-byte super-block headers]:
+#        +0 fp16 d, +2 fp16 dmin, +4..+11 byte j = (sc_j & 15) | (m_j & 15) << 4,
+#        +12 u32: bits 2j..2j+1 = sc_j >> 4, bits 16+2j..17+2j = m_j >> 4
+# Row stride = K/2 + K/16 (same as Q4_0, 4.5 bits/weight). K % 256 == 0.
+# ---------------------------------------------------------------------------
+def _qkx_search(x, wts, nmax=15, rmin=-1.0, rdelta=0.1, nstep=20):
+    """Vectorized llama.cpp make_qkx2_quants: per 32-block (scale>=0, minv>=0) for
+    w ~= scale*q - minv, q in [0, nmax], minimizing the weighted squared error."""
+    xmin = np.minimum(np.min(x, axis=-1, keepdims=True), 0.0)
+    xmax = np.max(x, axis=-1, keepdims=True)
+    rng = np.where(xmax - xmin > 0, xmax - xmin, 1.0)
+    sw = np.sum(wts, axis=-1, keepdims=True)
+    sx = np.sum(wts * x, axis=-1, keepdims=True)
+    best_s = (rng / nmax)
+    best_m = xmin
+    q = np.clip(np.rint((x - xmin) * (nmax / rng)), 0, nmax)
+    best_err = np.sum(wts * (best_s * q + best_m - x) ** 2, axis=-1, keepdims=True)
+    for k in range(nstep + 1):
+        iscale = (rmin + rdelta * k + nmax) / rng
+        l = np.clip(np.rint(iscale * (x - xmin)), 0, nmax)
+        sl = np.sum(wts * l, axis=-1, keepdims=True)
+        sl2 = np.sum(wts * l * l, axis=-1, keepdims=True)
+        sxl = np.sum(wts * x * l, axis=-1, keepdims=True)
+        D = sw * sl2 - sl * sl
+        ok = D > 0
+        Ds = np.where(ok, D, 1.0)
+        s = (sw * sxl - sx * sl) / Ds
+        m = (sl2 * sx - sl * sxl) / Ds
+        pos = m > 0
+        s = np.where(pos, sxl / np.where(sl2 > 0, sl2, 1.0), s)
+        m = np.where(pos, 0.0, m)
+        err = np.sum(wts * (s * l + m - x) ** 2, axis=-1, keepdims=True)
+        better = ok & (err < best_err)
+        best_s = np.where(better, s, best_s)
+        best_m = np.where(better, m, best_m)
+        best_err = np.where(better, err, best_err)
+    return np.maximum(best_s[..., 0], 0.0), np.maximum(-best_m[..., 0], 0.0)
+
+
+def _quantize_q4k_rows(w: np.ndarray, imp=None) -> bytes:
+    M, K = w.shape
+    nsb = K // 256
+    x = w.reshape(M, nsb, 8, 32).astype(np.float32, copy=False)
+    if imp is not None:
+        sigma2 = np.mean(x * x, axis=(1, 2, 3), keepdims=True)
+        wts = imp.reshape(1, nsb, 8, 32).astype(np.float32) * np.sqrt(sigma2 + x * x)
+    else:
+        av = np.sqrt(np.mean(x * x, axis=-1, keepdims=True))
+        wts = av + np.abs(x)
+    sc, mn = _qkx_search(x, wts)                       # [M, nsb, 8]
+    d = (np.max(sc, axis=-1) / 63.0).astype(np.float16)    # [M, nsb]
+    dm = (np.max(mn, axis=-1) / 63.0).astype(np.float16)
+    df, dmf = d.astype(np.float32)[..., None], dm.astype(np.float32)[..., None]
+    scq = np.clip(np.rint(sc / np.where(df > 0, df, 1.0)), 0, 63).astype(np.uint32)
+    mnq = np.clip(np.rint(mn / np.where(dmf > 0, dmf, 1.0)), 0, 63).astype(np.uint32)
+    s_eff = (df * scq)[..., None]                      # [M, nsb, 8, 1]
+    m_eff = (dmf * mnq)[..., None]
+    q = np.clip(np.rint((x + m_eff) / np.where(s_eff > 0, s_eff, 1.0)), 0, 15)
+    q = np.where(s_eff > 0, q, 0).astype(np.uint8).reshape(M, K // 64, 2, 32)
+    packed = (q[:, :, 0, :] | (q[:, :, 1, :] << 4)).astype(np.uint8).reshape(M, K // 2)
+    hdr = np.zeros((M, nsb, 16), dtype=np.uint8)
+    hdr[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(M, nsb, 2)
+    hdr[:, :, 4:12] = ((scq & 15) | ((mnq & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hi = np.sum(((scq >> 4) & 3) << sh, axis=-1) + np.sum(((mnq >> 4) & 3) << (sh + 16), axis=-1)
+    hdr[:, :, 12:16] = hi.astype("<u4").view(np.uint8).reshape(M, nsb, 4)
+    return np.concatenate([packed, hdr.reshape(M, nsb * 16)], axis=1).tobytes()
+
+
+def quantize_matrix_q4k_row_split(w: np.ndarray, imp=None) -> bytes:
+    """Quantize [M, K] float32 into per-row split Q4_K (asm layout, see above)."""
+    assert w.ndim == 2
+    M, K = w.shape
+    assert K % 256 == 0, f"K={K} must be a multiple of 256 for Q4_K"
+    if imp is not None:
+        assert imp.shape == (K,), f"imatrix shape {imp.shape} != ({K},)"
+        imp = np.maximum(imp.astype(np.float32), np.float32(1e-10))
+    rows = max(1, CHUNK_ELEMS // K)
+    out = b"".join(_quantize_q4k_rows(w[r : r + rows], imp) for r in range(0, M, rows))
+    assert len(out) == M * (K // 2 + K // 16)
+    return out
+
+
+def dequantize_q4k_rows(buf: bytes, M: int, K: int) -> np.ndarray:
+    """Reference decoder for Q4_K (asm layout) row-split bytes -> [M, K] float32."""
+    nsb = K // 256
+    a = np.frombuffer(buf, dtype=np.uint8).reshape(M, K // 2 + K // 16)
+    packed = a[:, : K // 2].reshape(M, K // 64, 32)
+    lo = packed & 0x0F
+    hi = packed >> 4
+    q = np.stack([lo, hi], axis=2).reshape(M, nsb, 8, 32).astype(np.float32)
+    h = a[:, K // 2 :].reshape(M, nsb, 16)
+    d = h[:, :, 0:2].copy().view("<f2").astype(np.float32)          # [M, nsb, 1]
+    dm = h[:, :, 2:4].copy().view("<f2").astype(np.float32)
+    b = h[:, :, 4:12].astype(np.uint32)
+    hb = h[:, :, 12:16].copy().view("<u4").astype(np.uint32)        # [M, nsb, 1]
+    sh = np.arange(8, dtype=np.uint32) * 2
+    sc = (b & 15) | (((hb >> sh) & 3) << 4)
+    mn = (b >> 4) | (((hb >> (sh + 16)) & 3) << 4)
+    s_eff = (d * sc)[..., None]
+    m_eff = (dm * mn)[..., None]
+    return (q * s_eff - m_eff).reshape(M, K)
+
+
+def n_layers_hint(model_dir: str) -> int:
+    with open(os.path.join(model_dir, "config.json")) as f:
+        return int(json.load(f)["num_hidden_layers"])
 
 
 def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
@@ -308,11 +438,12 @@ def build_tokenizer_blob(tok_json_path: str, vocab_size: int) -> bytes:
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
-                 q8_keep=()):
+                 q8_keep=(), imatrix=None):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V2 if use_fp16 else VERSION_V1
-    q4_layers = quant == "q4_0"
+    q4_layers = quant in ("q4_0", "q4_k")
+    q4k = quant == "q4_k"
     q4_embed = embed_quant == "q4_0"
     # per-projection Q4_0 mask (bit i = proj i in q,k,v,o,gate,up,down order)
     groups = {"qkv": 0x07, "o": 0x08, "gate_up": 0x30, "down": 0x40}
@@ -324,9 +455,18 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         assert use_fp16, "Q4_0 needs --scale-dtype fp16"
         version = VERSION_V3
 
-    def quant_mat(mat, is_q4):
+    im = None
+    if imatrix:
+        im = np.load(imatrix)
+        print(f"Using imatrix {imatrix} ({int(im['ntokens'])} calibration tokens)")
+        assert f"{n_layers_hint(model_dir) - 1}.down" in im.files, "imatrix does not match this model"
+
+    def quant_mat(mat, is_q4, imp_key=None):
         if is_q4:
-            return quantize_matrix_q4_0_row_split(mat, search=q4_search)
+            imp = im[imp_key] if (im is not None and imp_key) else None
+            if q4k and imp_key:
+                return quantize_matrix_q4k_row_split(mat, imp=imp)
+            return quantize_matrix_q4_0_row_split(mat, search=q4_search, imp=imp)
         return quantize_matrix_q8_0_row_split(mat, scale_dtype=scale_dtype)
     with open(os.path.join(model_dir, "config.json"), "r") as f:
         cfg = json.load(f)
@@ -412,7 +552,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
                     assert out.tell() == before, f"{name}: padding would break the fused matmul"
                 mat = read_tensor_f32(sf, hdr, data_offset, name)
                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
-                out.write(quant_mat(mat, bool(q4_mask >> i & 1)))
+                grp = ("qkv", "qkv", "qkv", "o", "gate_up", "gate_up", "down")[i]
+                out.write(quant_mat(mat, bool(q4_mask >> i & 1), f"{l}.{grp}"))
 
             layer_end = pad64(out)
             this_stride = layer_end - layer_start
@@ -434,6 +575,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         # Write 128-byte header
         flags = (FLAG_TIED_EMB if tie_emb else 0) | FLAG_QK_NORM | (FLAG_FP16_SCALES if use_fp16 else 0)
         flags |= (FLAG_Q4_LAYERS if q4_layers else 0) | (FLAG_Q4_EMBED if q4_embed else 0)
+        flags |= FLAG_Q4K if (q4k and q4_layers) else 0
         eos_1 = 151645  # <|im_end|>
         eos_2 = 151643  # <|endoftext|>
         header = struct.pack(
@@ -484,14 +626,15 @@ def main():
     ap.add_argument("--out", default="models/qwen3-0.6b-q8_0.asmbin", help="Output .asmbin path")
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--scale-dtype", choices=["fp16", "fp32"], default="fp16", help="Per-block Q8_0 scale dtype (fp16 -> v2 compact, fp32 -> v1 legacy)")
-    ap.add_argument("--quant", choices=["q8_0", "q4_0"], default="q8_0", help="Weight type of the per-layer projections (q4_0 -> .asmbin v3)")
+    ap.add_argument("--quant", choices=["q8_0", "q4_0", "q4_k"], default="q8_0", help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v3)")
     ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0", help="Weight type of the tied embedding / LM head")
     ap.add_argument("--q8-keep", default="", help="with --quant q4_0: comma list of projection groups kept Q8_0 (qkv,o,gate_up,down)")
+    ap.add_argument("--imatrix", help="importance matrix .npz from scripts/make_imatrix.py (weights the Q4_0 scale search)")
     ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse", help="Q4_0 block scale: RMSE search (default) or llama.cpp-style max/-8")
     args = ap.parse_args()
     export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
                  quant=args.quant, embed_quant=args.embed_quant, q4_search=args.q4_search,
-                 q8_keep=[g for g in args.q8_keep.split(",") if g])
+                 q8_keep=[g for g in args.q8_keep.split(",") if g], imatrix=args.imatrix)
 
 
 if __name__ == "__main__":
