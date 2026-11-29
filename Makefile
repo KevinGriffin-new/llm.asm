@@ -28,6 +28,7 @@ TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
 TEST_Q4 := $(BUILD)/test_q4
 TEST_KV8 := $(BUILD)/test_kv8
+TEST_TILE := $(BUILD)/test_tile
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -57,6 +58,12 @@ TEST_KV8_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_kv8.o
 
+TEST_TILE_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_tile.o
+
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os
@@ -76,6 +83,7 @@ OS_OBJS := \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/hotreload.o \
+	$(OS_BUILD)/cpupm.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
@@ -99,7 +107,7 @@ TRAIN_OBJS := \
 
 FORCE:
 
-.PHONY: FORCE all inference test-math test-q4 test-kv8 check os os-check os-iso os-run train train-check check-all clean
+.PHONY: FORCE all inference test-math test-q4 test-kv8 test-tile check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -119,6 +127,12 @@ $(KV8_STAMP): | $(BUILD)
 
 $(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(SHARED_DIR)/matmul_tile.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(SHARED_DIR)/matmul_tile.asm $(FAST_Q8_STAMP) $(KV8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -150,6 +164,15 @@ $(TEST_KV8): $(TEST_KV8_OBJS)
 test-kv8: $(TEST_KV8)
 	python3 scripts/test_kv8.py --bin $(TEST_KV8)
 
+$(BUILD)/test_tile.o: $(P1_DIR)/test_tile.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_TILE): $(TEST_TILE_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_TILE_OBJS) -o $@
+
+test-tile: $(TEST_TILE)
+	python3 scripts/test_tile.py --bin $(TEST_TILE)
+
 check: $(TARGET)
 	ls -la $(TARGET)
 	file $(TARGET)
@@ -171,9 +194,6 @@ $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/consta
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
-	$(NASM) $(OS_AFLAGS) $< -o $@
-
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) $(KV8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)

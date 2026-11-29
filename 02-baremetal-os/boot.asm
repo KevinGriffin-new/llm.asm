@@ -31,6 +31,8 @@ global g_mb_magic
 global g_mb_info
 global g_boot_tsc
 global g_has_avx2_fma
+global msr_rd_safe
+global msr_wr_safe
 
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
@@ -332,7 +334,13 @@ ISR_NOERR 9
 ISR_ERR   10
 ISR_ERR   11
 ISR_ERR   12
-ISR_ERR   13
+; Vector 13 (#GP): recoverable when g_msr_probe is set, so RDMSR/WRMSR
+; of unsupported MSRs (common in QEMU) does not panic the machine.
+isr_stub_13:
+    cmp     dword [rel g_msr_probe], 0
+    jne     msr_probe_gp
+    push    qword 13
+    jmp     isr_common
 ISR_ERR   14
 ISR_NOERR 15
 ISR_NOERR 16
@@ -351,6 +359,81 @@ ISR_NOERR 28
 ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
+
+; Recoverable #GP from an RDMSR/WRMSR probe. Stack: err, rip, cs, rflags.
+; RDMSR and WRMSR are 2-byte opcodes (0F 32 / 0F 30) with no prefix.
+msr_probe_gp:
+    mov     dword [rel g_msr_ok], 0
+    mov     dword [rel g_msr_probe], 0
+    add     qword [rsp + 8], 2
+    add     rsp, 8
+    iretq
+
+; ----------------------------------------------------------------------------
+; uint64 msr_rd_safe(uint32 ecx) -> rax, CF=1 on #GP
+; uint64 in rax on success. Serialises with a small spinlock so APs and the
+; BSP never overlap a probe (the #GP flag is a single global).
+; ----------------------------------------------------------------------------
+msr_rd_safe:
+    push    rbx
+    mov     ebx, ecx
+.acq:
+    mov     eax, 1
+    xchg    eax, [rel g_msr_lock]
+    test    eax, eax
+    jz      .held
+    pause
+    jmp     .acq
+.held:
+    mov     dword [rel g_msr_ok], 1
+    mov     dword [rel g_msr_probe], 1
+    mov     ecx, ebx
+    rdmsr
+    mov     dword [rel g_msr_probe], 0
+    mov     dword [rel g_msr_lock], 0
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     dword [rel g_msr_ok], 0
+    je      .fail
+    pop     rbx
+    clc
+    ret
+.fail:
+    xor     eax, eax
+    pop     rbx
+    stc
+    ret
+
+; void msr_wr_safe(uint32 ecx, uint64 val in rdi) -> CF=1 on #GP
+msr_wr_safe:
+    push    rbx
+    mov     ebx, ecx
+    mov     rax, rdi
+    mov     rdx, rdi
+    shr     rdx, 32
+.acq:
+    mov     ecx, 1
+    xchg    ecx, [rel g_msr_lock]
+    test    ecx, ecx
+    jz      .held
+    pause
+    jmp     .acq
+.held:
+    mov     dword [rel g_msr_ok], 1
+    mov     dword [rel g_msr_probe], 1
+    mov     ecx, ebx
+    wrmsr
+    mov     dword [rel g_msr_probe], 0
+    mov     dword [rel g_msr_lock], 0
+    cmp     dword [rel g_msr_ok], 0
+    je      .fail
+    pop     rbx
+    clc
+    ret
+.fail:
+    pop     rbx
+    stc
+    ret
 
 ; ============================================================================
 ; Read-only tables & GDT
@@ -410,3 +493,7 @@ g_boot_tsc:     resq 1
 g_mb_magic:     resd 1
 g_mb_info:      resd 1
 g_has_avx2_fma: resd 1
+alignb 4
+g_msr_probe:    resd 1
+g_msr_ok:       resd 1
+g_msr_lock:     resd 1

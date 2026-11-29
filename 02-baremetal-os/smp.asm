@@ -21,11 +21,15 @@ extern pml4_table
 extern gdt64_ptr
 extern idt64_ptr
 extern enable_avx_fpu
+extern cpu_pm_init_core
 extern pit_delay_us
 extern timer_ns
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
+extern quantize_x_q8_0_slot
+extern g_tile_n
+extern g_tile_xstride
 extern gqa_attn_range
 %endif
 
@@ -34,6 +38,8 @@ section .text
 global smp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_matmul_q8_0_tile
+global tp_on_all_cores
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -534,6 +540,7 @@ ap_entry64:
 
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
+    call    cpu_pm_init_core            ; apply /turbo policy if already requested
 
     ; Record own APIC ID in ap_started[] and announce online
     mov     rax, [rel g_smp_apic_base]
@@ -561,6 +568,10 @@ ap_entry64:
     mov     r8, [rel tp_n_threads]
     cmp     r12, r8
     jae     .job_done
+
+    ; Per-core callback (turbo/HWP): every participating worker runs it
+    cmp     qword [rel tp_K], -1
+    je      .run_fn
 
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
@@ -622,6 +633,9 @@ ap_entry64:
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range
     jmp     .job_done
+.run_fn:
+    call    qword [rel tp_W]
+    jmp     .job_done
 %if FAST_Q8
 .run_attn:
     mov     rcx, r14                    ; h0
@@ -654,11 +668,57 @@ tp_shutdown:
     ret
 
 ; ----------------------------------------------------------------------------
+
+; ----------------------------------------------------------------------------
+; void tp_matmul_q8_0_tile(const void *W, const float *x, float *out,
+;                          uint64 M, uint64 K)
+; Same ABI as tp_matmul_q8_0. Caller has already set g_tile_n / strides.
+; Quantizes slots 0..n-1 then reuses the existing row-slice dispatch;
+; matmul_q8_0_range forwards to the tiled kernels when g_tile_n >= 2.
+; ----------------------------------------------------------------------------
+tp_matmul_q8_0_tile:
+%if FAST_Q8
+    cmp     dword [rel g_tile_n], 2
+    jb      tp_matmul_q8_0
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r8
+    push    rbx
+    xor     ebx, ebx
+.qlp:
+    cmp     ebx, [rel g_tile_n]
+    jae     .qd
+    mov     rdi, [rsp + 32]             ; x base (rsi after 4 later pushes + rbx)
+    ; stack after 6 pushes: [0]=rbx [8]=r8 [16]=rcx [24]=rdx [32]=rsi [40]=rdi
+    mov     rax, rbx
+    imul    rax, [rel g_tile_xstride]
+    add     rdi, rax
+    mov     rsi, [rsp + 8]              ; K
+    mov     edx, ebx
+    call    quantize_x_q8_0_slot
+    inc     ebx
+    jmp     .qlp
+.qd:
+    pop     rbx
+    pop     r8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    jmp     tp_matmul_q8_0.dispatch
+%else
+    jmp     tp_matmul_q8_0
+%endif
+
 ; void tp_matmul_q8_0(const void *W, const float *x, float *out, uint64 M, uint64 K)
 ; Exact same ABI and 4-row-aligned partitioning as Phase 1 src/threads.asm!
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
+    ; Decode / single-token: force the untiled kernel
+    mov     dword [rel g_tile_n], 0
     ; Quantize input vector x[0..K-1] to Q8_0 ONCE before waking AP cores
     push    rdi
     push    rsi
@@ -674,6 +734,7 @@ tp_matmul_q8_0:
     pop     rsi
     pop     rdi
 %endif
+.dispatch:
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1
     jle     .single_thread
@@ -792,6 +853,59 @@ tp_gqa_attn:
     xor     ecx, ecx                    ; h0 = 0
     jmp     gqa_attn_range
 %endif
+
+; ----------------------------------------------------------------------------
+; void tp_on_all_cores(void (*fn)(void) in rdi)
+; Run fn on the BSP and every worker that participates in the thread pool.
+; Used to apply a turbo/HWP policy per core. fn must be #GP-safe and must
+; not re-enter the thread pool. If SMP is not up, fn runs only on the caller.
+; ----------------------------------------------------------------------------
+tp_on_all_cores:
+    test    rdi, rdi
+    jz      .ret
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .just_me
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax                    ; n_threads
+    mov     [rel tp_W], rdi
+    mov     qword [rel tp_K], -1
+    mov     qword [rel tp_M], 1         ; non-zero so slice math is harmless
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d                        ; new_gen
+
+    call    qword [rel tp_W]
+
+    lea     rdi, [rel tp_done_arr]
+    mov     rcx, 1
+.wait:
+    cmp     rcx, rbx
+    jae     .done
+    mov     rdx, rcx
+    shl     rdx, 6
+.spin:
+    cmp     dword [rdi + rdx], r12d
+    je      .next
+    pause
+    jmp     .spin
+.next:
+    inc     rcx
+    jmp     .wait
+.done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+.just_me:
+    jmp     rdi
 
 ; ============================================================================
 ; Position-Independent 16-bit -> 32-bit -> 64-bit AP Trampoline (copied to 0x8000)
