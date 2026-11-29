@@ -9,7 +9,8 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
-available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
+available (--accel kvm, -cpu host), TCG (--accel tcg, -cpu max; very slow),
+or Windows Hypervisor Platform (--accel whpx, -cpu max -accel whpx,kernel-irqchip=off).
 
 Examples:
   scripts/test_qemu_boot.py gen --model models/qwen3-0.6b-q8_0.asmbin \
@@ -38,8 +39,12 @@ DECODE_RE = re.compile(
 
 
 def build_cmd(a):
-    cpu = "host" if a.accel == "kvm" else "max"
-    accel = ["-enable-kvm"] if a.accel == "kvm" else ["-accel", "tcg,thread=multi"]
+    if a.accel == "kvm":
+        cpu, accel = "host", ["-enable-kvm"]
+    elif a.accel == "whpx":
+        cpu, accel = "max", ["-accel", "whpx,kernel-irqchip=off"]
+    else:
+        cpu, accel = "max", ["-accel", "tcg,thread=multi"]
     cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
         cmd += ["-cdrom", a.iso, "-boot", "d"]
@@ -228,10 +233,10 @@ def main():
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
-    ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm")
+    ap.add_argument("--accel", choices=["kvm", "tcg", "whpx"], default="kvm")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
-    ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm / 3600 tcg)")
+    ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm/whpx / 3600 tcg)")
     ap.add_argument("--prompt", default="Hello")
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
@@ -245,6 +250,10 @@ def main():
 
     if a.iso and a.mode != "banner":
         ap.error("--iso supports banner mode only (the ISO's cmdline is fixed at build time)")
+    if a.accel == "whpx" and sys.platform not in ("win32", "cygwin", "msys"):
+        print(f"error: --accel whpx is only available on Windows (this host is {sys.platform!r})",
+              file=sys.stderr)
+        return 2
     for path in ([a.iso] if a.iso else [a.kernel, a.model]):
         if not os.path.isfile(path):
             print(f"error: missing file: {path}", file=sys.stderr)
@@ -252,7 +261,7 @@ def main():
     if a.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         print("error: --accel kvm but /dev/kvm is not accessible", file=sys.stderr)
         return 2
-    timeout = a.timeout or (120 if a.accel == "kvm" else 3600)
+    timeout = a.timeout or (3600 if a.accel == "tcg" else 120)
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
