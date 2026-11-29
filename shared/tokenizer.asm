@@ -142,8 +142,10 @@ tok_encode_bpe:
 
 ; ----------------------------------------------------------------------------
 ; uint64 tok_build_chat_prompt(const char *prompt, uint32 *out_toks,
-;                              uint64 max_toks, int raw_mode, int think_mode)
-; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode
+;                              uint64 max_toks, int raw_mode, int think_mode,
+;                              const char *system)
+; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode,
+; r9 = system (nullable / empty = no system turn)
 ; Returns total number of tokens written to out_toks.
 ; ----------------------------------------------------------------------------
 tok_build_chat_prompt:
@@ -152,12 +154,14 @@ tok_build_chat_prompt:
     push    r13
     push    r14
     push    r15                         ; 5 pushes -> 16B aligned
+    sub     rsp, 16                     ; [rsp]=system ptr, still 16B aligned
 
     mov     r12, rdi                    ; prompt
     mov     r13, rsi                    ; out_toks
     mov     r14, rdx                    ; max_toks
     mov     r15, rcx                    ; raw_mode
     mov     rbx, r8                     ; think_mode
+    mov     [rsp], r9                   ; system
 
     mov     rdi, r12
     call    str_len                     ; rax = prompt byte length
@@ -174,18 +178,46 @@ tok_build_chat_prompt:
     jmp     .done
 
 .chat_mode:
-    ; Prefix: <|im_start|> user \n  (3 tokens)
-    mov     dword [r13 + 0], TOK_IM_START
-    mov     dword [r13 + 4], TOK_USER
-    mov     dword [r13 + 8], TOK_NL
+    xor     r15d, r15d                  ; r15 = token count so far (reuse raw_mode)
+    mov     r9, [rsp]
+    test    r9, r9
+    jz      .user_turn
+    cmp     byte [r9], 0
+    je      .user_turn
 
-    ; Encode user message into out_toks + 3
-    mov     rdi, r12
+    ; System turn: <|im_start|> system \n {system} <|im_end|> \n
+    mov     dword [r13 + 0], TOK_IM_START
+    mov     dword [r13 + 4], TOK_SYSTEM
+    mov     dword [r13 + 8], TOK_NL
+    mov     rdi, r9
+    mov     [rsp + 8], rax              ; save user prompt byte length
+    call    str_len
+    mov     rdi, [rsp]
     mov     rsi, rax
     lea     rdx, [r13 + 12]
-    lea     rcx, [r14 - 16]
+    lea     rcx, [r14 - 24]
     call    tok_encode_bpe
-    lea     rcx, [rax + 3]              ; current count
+    lea     r15, [rax + 3]
+    mov     dword [r13 + r15*4 + 0], TOK_IM_END
+    mov     dword [r13 + r15*4 + 4], TOK_NL
+    add     r15, 2
+    mov     rax, [rsp + 8]              ; restore user prompt length
+
+.user_turn:
+    ; Prefix: <|im_start|> user \n  (3 tokens)
+    mov     dword [r13 + r15*4 + 0], TOK_IM_START
+    mov     dword [r13 + r15*4 + 4], TOK_USER
+    mov     dword [r13 + r15*4 + 8], TOK_NL
+
+    ; Encode user message after the 3-token prefix
+    mov     rdi, r12
+    mov     rsi, rax
+    lea     rdx, [r13 + r15*4 + 12]
+    mov     rcx, r14
+    sub     rcx, r15
+    sub     rcx, 16
+    call    tok_encode_bpe
+    lea     rcx, [rax + r15 + 3]        ; current count
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)
     mov     dword [r13 + rcx*4 + 0],  TOK_IM_END
@@ -207,6 +239,7 @@ tok_build_chat_prompt:
 .ret_cnt:
     mov     rax, rcx
 .done:
+    add     rsp, 16
     pop     r15
     pop     r14
     pop     r13

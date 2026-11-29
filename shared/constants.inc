@@ -99,6 +99,7 @@
 %define TOK_THINK_END       151668
 %define TOK_USER            872
 %define TOK_ASSISTANT       77091
+%define TOK_SYSTEM          8948        ; "system" (Qwen3 chat role)
 %define TOK_NL              198
 %define TOK_NL2             271
 
@@ -107,6 +108,7 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+%define MAX_CTX_LEN         32768       ; hard cap on KV length (Qwen3 RoPE is 32K+)
 
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -171,4 +173,6 @@
 %define Q4C_ALL             15
 %define CTX_Q4_TYPE         384         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
 %define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
-%define CTX_SIZE            392
+%define CTX_BUF_K_SCALES    392         ; float* [n_layers * n_kv_heads * max_seq] (Q8 KV)
+%define CTX_BUF_V_SCALES    400
+%define CTX_SIZE            416

@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     # Fork CI: also run on pushes to work branches (drop before an upstream PR)
-    branches: [main, hot-reload, q4, combined]
+    branches: [main, hot-reload, q4, kv8-sampling-qol, combined]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -40,6 +40,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-numpy
           python3 scripts/test_math.py
           make test-q4
+          make test-kv8
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common
@@ -124,6 +125,13 @@ jobs:
             --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
             --expect-quant "$EXPECT_QUANT" \
             --log "build/ci-logs/banner-$SIZE-$QUANT.log"
+
+      - name: REPL command test (sampling / QoL, no generation)
+        run: |
+          python3 scripts/test_qemu_boot.py repl --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --expect-quant "$EXPECT_QUANT" \
+            --log "build/ci-logs/repl-$SIZE-$QUANT.log"
 
       - name: Generation test (batch prompt, 8 tokens)
         run: |
