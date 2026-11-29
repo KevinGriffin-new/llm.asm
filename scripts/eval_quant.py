@@ -43,13 +43,38 @@ def _fq_q4(w, name=None):
     return ew.dequantize_q4_0_rows(ew.quantize_matrix_q4_0_row_split(w), M, K)
 
 
+_GRP = {"q_proj": "qkv", "k_proj": "qkv", "v_proj": "qkv", "o_proj": "o",
+        "gate_proj": "gate_up", "up_proj": "gate_up", "down_proj": "down"}
+
+
+def make_fq(kind, imatrix=None):
+    """Quantize-dequantize function for --ref-fake-quant, optionally imatrix-weighted
+    exactly like export_weights.py --imatrix."""
+    if kind is None:
+        return None
+    if kind == "q8_0":
+        return _fq_q8
+    im = np.load(imatrix) if imatrix else None
+
+    def f(w, name):
+        M, K = w.shape
+        imp = None
+        if im is not None:
+            m = re.search(r"layers\.(\d+)\.\w+\.(\w+)$", name)
+            imp = im[f"{m.group(1)}.{_GRP[m.group(2)]}"]
+        if kind == "q4_0":
+            return ew.dequantize_q4_0_rows(ew.quantize_matrix_q4_0_row_split(w, imp=imp), M, K)
+        return ew.dequantize_q4k_rows(ew.quantize_matrix_q4k_row_split(w, imp=imp), M, K)
+    return f
+
+
 class Bf16Ref:
     """FP32 forward pass from BF16 weights. fake_quant='q4_0' / 'q8_0' replaces the 7
     projections by their quantize-dequantize image (embedding then Q8_0), so the
     asm engine can be checked against exactly the weights it runs."""
 
-    def __init__(self, model_dir, fake_quant=None):
-        self.fq = {"q4_0": _fq_q4, "q8_0": _fq_q8, None: None}[fake_quant]
+    def __init__(self, model_dir, fake_quant=None, imatrix=None):
+        self.fq = make_fq(fake_quant, imatrix)
         self.stats = None  # dict -> accumulate sum(x^2) per input channel of every projection group
         with open(os.path.join(model_dir, "config.json")) as f:
             self.cfg = json.load(f)
@@ -167,12 +192,13 @@ def main():
     ap.add_argument("--bin", default="build/asm-llm")
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--json", help="write results here")
-    ap.add_argument("--ref-fake-quant", choices=["q4_0", "q8_0"],
+    ap.add_argument("--ref-fake-quant", choices=["q4_0", "q4_k", "q8_0"],
                     help="reference uses quantize-dequantized projections (kernel exactness check)")
+    ap.add_argument("--ref-imatrix", help="imatrix .npz used for --ref-fake-quant (as export --imatrix)")
     a = ap.parse_args()
 
     np.seterr(over="ignore")
-    ref = Bf16Ref(a.bf16_dir, a.ref_fake_quant)
+    ref = Bf16Ref(a.bf16_dir, a.ref_fake_quant, a.ref_imatrix)
     vocab = ref.cfg["vocab_size"]
     names = ["bf16-ref"] + [os.path.basename(m) for m in a.models]
     tot = {n: {"nll": 0.0, "kl_ref": 0.0, "top1_ref": 0, "kl_first": 0.0, "top1_first": 0} for n in names}
