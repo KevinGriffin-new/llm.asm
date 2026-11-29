@@ -961,21 +961,28 @@ print_boot_banner:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
     call    print_model_name
-    ; weight type: Q8_0 (v1/v2); v3: Q4_0 (all projections Q4, embedding Q8),
-    ; Q4_0-mix (some projections Q8), Q4_0-all (embedding / LM head Q4 too)
+    ; weight type: Q8_0 (v1/v2); v3: Q4_0 / Q4_K (all projections Q4, embedding
+    ; Q8), -mix (some projections Q8), -all (embedding / LM head Q4_0 too)
     lea     rax, [rel g_ctx]
     lea     rsi, [rel ban_q8]
     mov     ecx, [rax + CTX_Q4_LAYERS]
     test    ecx, ecx
     jz      .quant_str
     lea     rsi, [rel ban_q4]
+    cmp     dword [rax + CTX_Q4_TYPE], 2
+    jne     .quant_mix
+    lea     rsi, [rel ban_q4k]
+.quant_mix:
     cmp     ecx, Q4C_ALL
     je      .quant_emb
-    lea     rsi, [rel ban_q4_mix]       ; some projections kept Q8_0
+    add     rsi, ban_q4_mix - ban_q4    ; "-mix": some projections kept Q8_0
 .quant_emb:
     cmp     dword [rax + CTX_Q4_EMBED], 0
     je      .quant_str
     lea     rsi, [rel ban_q4_all]       ; embedding / LM head Q4_0 too
+    cmp     dword [rax + CTX_Q4_TYPE], 2
+    jne     .quant_str
+    lea     rsi, [rel ban_q4k_all]
 .quant_str:
     mov     edi, 1
     call    write_cstr
@@ -1459,9 +1466,13 @@ ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
 ban_qwen3:      db "Qwen3-", 0
 ban_q8:         db " Q8_0 (", 0
+; ban_q4k / ban_q4k_mix must sit at the same distance as ban_q4 / ban_q4_mix
 ban_q4:         db " Q4_0 (", 0
 ban_q4_mix:     db " Q4_0-mix (", 0
 ban_q4_all:     db " Q4_0-all (", 0
+ban_q4k:        db " Q4_K (", 0
+ban_q4k_mix:    db " Q4_K-mix (", 0
+ban_q4k_all:    db " Q4_K-all (", 0
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0

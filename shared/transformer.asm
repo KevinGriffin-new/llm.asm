@@ -62,8 +62,11 @@ global gqa_attn_range
 ; Select the weight type (Q4_0 / Q8_0) of the next layer matmul from CTX_Q4_LAYERS
 %macro SET_WQ4 1
 %if FAST_Q8
-    mov     edi, [rbx + CTX_Q4_LAYERS]
-    and     edi, %1
+    xor     edi, edi                    ; 0 = Q8_0
+    test    dword [rbx + CTX_Q4_LAYERS], %1
+    jz      %%set
+    mov     edi, [rbx + CTX_Q4_TYPE]    ; 1 = Q4_0, 2 = Q4_K
+%%set:
     call    matmul_set_wq4
 %endif
 %endmacro
@@ -158,6 +161,12 @@ model_init:
     jz      .err_bad_hdr                ; Q4_0 always uses fp16 block scales
     test    edx, HDR_FLAG_Q4_EMBED
     setnz   r9b
+    mov     r11d, 1                     ; Q4 layer type: 1 = Q4_0
+    test    edx, HDR_FLAG_Q4K
+    jz      .q4_type
+    mov     r11d, 2                     ;                2 = Q4_K
+.q4_type:
+    mov     [rbx + CTX_Q4_TYPE], r11d
     test    edx, HDR_FLAG_Q4_LAYERS
     jz      .ver_ok
     mov     ecx, [r15 + HDR_Q4_MASK]    ; per-projection Q4_0 mask (q,k,v,o,gate,up,down)

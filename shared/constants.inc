@@ -48,6 +48,7 @@
 %define HDR_FLAG_FP16_SCALES 4
 %define HDR_FLAG_Q4_LAYERS  8           ; v3: the 7 per-layer projections are Q4_0
 %define HDR_FLAG_Q4_EMBED   16          ; v3: tied embedding / LM head is Q4_0
+%define HDR_FLAG_Q4K        32          ; v3: the Q4 layer projections use the Q4_K layout
 
 %define HDR_MAGIC           0
 %define HDR_VERSION         4
@@ -166,5 +167,6 @@
 %define Q4C_GU              4           ;   fused gate|up
 %define Q4C_DOWN            8           ;   down_proj
 %define Q4C_ALL             15
+%define CTX_Q4_TYPE         384         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
 %define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
-%define CTX_SIZE            384
+%define CTX_SIZE            392

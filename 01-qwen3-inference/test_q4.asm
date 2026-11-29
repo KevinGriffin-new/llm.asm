@@ -4,11 +4,12 @@
 ; dequant_row_q4_0). Driven by scripts/test_q4.py against a NumPy reference.
 ;
 ; stdin : u64 M, u64 K, u64 split (row where a 2nd partition starts),
-;         K f32 x, M * (K/2 + K/16) bytes of Q4_0 rows
+;         u64 wtype (1 = Q4_0, 2 = Q4_K),
+;         K f32 x, M * (K/2 + K/16) bytes of Q4_0 / Q4_K rows
 ; stdout: M f32 out (one call, rows 0..M)
 ;         M f32 out (two calls: rows 0..split, split..M)
-;         K/32 f32 activation scales, K int8 activation codes
-;         M*K f32 dequantized rows
+;         K/32 f32 activation scales, K/32 f32 xsum, K int8 activation codes
+;         M*K f32 dequantized rows (Q4_0 only)
 ; Limits: K <= 16384, M*K <= 2^22.
 ; ============================================================================
 
@@ -28,6 +29,7 @@ extern matmul_q8_0_range
 extern dequant_row_q4_0
 extern q8_xq_ptr
 extern q8_xs_ptr
+extern q8_xsum_ptr
 
 section .text
 global _start
@@ -61,7 +63,7 @@ read_all:
 _start:
     and     rsp, -16
     lea     rdi, [rel hdr]
-    mov     esi, 24
+    mov     esi, 32
     call    read_all
     mov     r12, [rel hdr]              ; M
     mov     r13, [rel hdr + 8]          ; K
@@ -83,7 +85,7 @@ _start:
 
     mov     edi, 1
     call    matmul_set_fp16
-    mov     edi, 1
+    mov     rdi, [rel hdr + 24]         ; wtype
     call    matmul_set_wq4
 
     lea     rdi, [rel xbuf]
@@ -115,8 +117,10 @@ _start:
     mov     r9, r12
     call    matmul_q8_0_range
 
-    ; dequant every row
+    ; dequant every row (Q4_0 only)
     xor     ebx, ebx
+    cmp     qword [rel hdr + 24], 1
+    jne     .write
 .dq:
     cmp     rbx, r12
     jae     .write
@@ -148,9 +152,16 @@ _start:
     shr     rdx, 3                      ; K/32 * 4
     call    sys_write_all
     mov     edi, 1
+    mov     rsi, [rel q8_xsum_ptr]
+    mov     rdx, r13
+    shr     rdx, 3
+    call    sys_write_all
+    mov     edi, 1
     mov     rsi, [rel q8_xq_ptr]
     mov     rdx, r13
     call    sys_write_all
+    cmp     qword [rel hdr + 24], 1
+    jne     .exit
     mov     edi, 1
     lea     rsi, [rel dqbuf]
     mov     rdx, r12
@@ -158,12 +169,13 @@ _start:
     shl     rdx, 2
     call    sys_write_all
 
+.exit:
     xor     edi, edi
     call    sys_exit_group
 
 section .bss
 alignb 64
-hdr:    resq 3
+hdr:    resq 4
 alignb 64
 xbuf:   resd 16384
 alignb 64
