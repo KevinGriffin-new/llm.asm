@@ -2092,7 +2092,7 @@ transformer_prefill_n:
     mov     [rsp + 8], rsi
     mov     [rsp + 16], rdx
     mov     [rsp + 24], rcx
-    lea     rbx, [rel g_ctx]
+    LOAD_CTX rbx                        ; target or draft (g_active_ctx)
 
     ; att_scale, gqa_ratio
     mov     rax, [rbx + CTX_HEAD_DIM]
