@@ -25,7 +25,7 @@ import sys
 import time
 
 BANNER_RE = re.compile(
-    rb"Model\s*:\s*(Qwen3-[0-9.]+B) (Q8_0) \((\d+) MiB @ (0x[0-9a-fA-F]+), (\d+)L, ctx=(\d+)\)"
+    rb"Model\s*:\s*(Qwen3-[0-9.]+B) (Q(?:8_0|4_0|4_K)(?:-all|-mix)?) \((\d+) MiB @ (0x[0-9a-fA-F]+), (\d+)L, ctx=(\d+)\)"
 )
 CPU_RE = re.compile(rb"CPU\s*:\s*([^\r\n]*)")
 SMP_RE = re.compile(rb"SMP\s*:\s*(\d+)/(\d+)\s+x86-64 cores online")
@@ -109,7 +109,10 @@ def main():
     ap.add_argument("--prompt", default="Hello")
     ap.add_argument("--max-tokens", type=int, default=8)
     ap.add_argument("--expect-model", help="e.g. Qwen3-0.6B (exact banner model name)")
+    ap.add_argument("--expect-quant", help="e.g. Q8_0 or Q4_0 (exact banner weight type)")
     ap.add_argument("--expect-text", help="substring the generated reply must contain")
+    ap.add_argument("--sane-reply", action="store_true",
+                    help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
     ap.add_argument("--min-decode-toks", type=float, default=0.0, help="fail if decode tok/s is lower")
     ap.add_argument("--log", help="write raw serial output here")
     a = ap.parse_args()
@@ -142,10 +145,13 @@ def main():
 
     check(seen, f"reached {'prompt' if a.mode == 'banner' else 'end of generation'} within {timeout}s")
     m = BANNER_RE.search(buf)
-    check(m is not None, "banner has `Model : Qwen3-<N>B Q8_0 (<MiB> MiB @ <addr>, <L>L, ctx=<N>)`")
+    check(m is not None, "banner has `Model : Qwen3-<N>B <Q8_0|Q4_0> (<MiB> MiB @ <addr>, <L>L, ctx=<N>)`")
     if m:
-        name, _, mib, _, layers, ctx = m.groups()
-        print(f"[test] banner: model={name.decode()} size={mib.decode()} MiB layers={layers.decode()} ctx={ctx.decode()}")
+        name, quant, mib, _, layers, ctx = m.groups()
+        print(f"[test] banner: model={name.decode()} quant={quant.decode()} size={mib.decode()} MiB layers={layers.decode()} ctx={ctx.decode()}")
+        if a.expect_quant:
+            check(quant.decode() == a.expect_quant,
+                  f"banner weight type is {a.expect_quant} (got {quant.decode()})")
         if a.expect_model:
             check(name.decode() == a.expect_model,
                   f"banner model is {a.expect_model} (got {name.decode()})")
@@ -166,6 +172,11 @@ def main():
         check(bool(reply), "model produced a non-empty reply")
         if a.expect_text:
             check(a.expect_text.lower() in reply.lower(), f"reply contains {a.expect_text!r}")
+        if a.sane_reply:
+            words = re.findall(r"[A-Za-z]{2,}", reply)
+            bad = sum(1 for ch in reply if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\t\n\r"))
+            check(len(words) >= 2 and bad == 0,
+                  f"reply looks sane (>= 2 words, no control/replacement chars; got {len(words)} words, {bad} bad)")
         pf, dc = PREFILL_RE.search(buf), DECODE_RE.search(buf)
         check(pf is not None, "prefill stats line present")
         check(dc is not None, "decode stats line present")

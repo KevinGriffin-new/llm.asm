@@ -47,6 +47,7 @@ AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_Q4 := $(BUILD)/test_q4
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -64,6 +65,12 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
+TEST_Q4_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q4.o
+
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os
@@ -71,6 +78,10 @@ OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+# Optional build tag shown as "Build : <id>" under the boot banner, e.g.
+#   make os BUILD_ID=$$(git rev-parse --short HEAD)
+BUILD_ID   ?=
+OS_ID_STAMP := $(OS_BUILD)/.build_id
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
@@ -78,6 +89,7 @@ OS_OBJS := \
 	$(OS_BUILD)/drivers.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
+	$(OS_BUILD)/hotreload.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
@@ -99,7 +111,9 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+FORCE:
+
+.PHONY: FORCE all inference test-math test-q4 check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -129,6 +143,15 @@ $(TARGET): $(P1_OBJS)
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
 
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q4): $(TEST_Q4_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+test-q4: $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4)
+
 check: $(TARGET)
 	ls -la $(TARGET)
 	file $(TARGET)
@@ -138,6 +161,13 @@ check: $(TARGET)
 # --- Phase 2 Targets ---
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
+
+# Rebuild hotreload.o whenever BUILD_ID changes
+$(OS_ID_STAMP): FORCE | $(OS_BUILD)
+	@echo '$(BUILD_ID)' | cmp -s - $@ || echo '$(BUILD_ID)' > $@
+
+$(OS_BUILD)/hotreload.o: $(P2_DIR)/hotreload.asm $(P2_DIR)/os_constants.inc $(OS_ID_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $(if $(BUILD_ID),-DBUILD_ID='"$(BUILD_ID)"') $< -o $@
 
 $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@

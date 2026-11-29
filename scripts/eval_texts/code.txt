@@ -1,0 +1,28 @@
+def merge_sorted(a, b):
+    """Merge two sorted lists into one sorted list."""
+    i, j = 0, 0
+    out = []
+    while i < len(a) and j < len(b):
+        if a[i] <= b[j]:
+            out.append(a[i])
+            i += 1
+        else:
+            out.append(b[j])
+            j += 1
+    out.extend(a[i:])
+    out.extend(b[j:])
+    return out
+
+
+def merge_sort(xs):
+    if len(xs) <= 1:
+        return xs
+    mid = len(xs) // 2
+    return merge_sorted(merge_sort(xs[:mid]), merge_sort(xs[mid:]))
+
+
+if __name__ == "__main__":
+    import random
+    data = [random.randint(0, 100) for _ in range(20)]
+    print(merge_sort(data))
+    assert merge_sort(data) == sorted(data)

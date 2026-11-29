@@ -37,6 +37,10 @@ extern timer_ns
 extern qemu_shutdown
 extern machine_reboot
 extern check_reboot_key
+extern hr_save_boot_info
+extern hr_print_status
+extern hr_reload
+extern g_hr_reloaded
 
 extern mem_init
 extern smp_init
@@ -61,6 +65,8 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+global g_mod_start
+global g_mod_end
 
 ; ============================================================================
 ; void kernel_main(void)
@@ -75,6 +81,7 @@ kernel_main:
 
     ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
     call    serial_init
+    call    hr_save_boot_info           ; keep mmap/cmdline for /reload; detect handoff
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
 
@@ -181,8 +188,12 @@ kernel_main:
 
     ; 6. Print colored Bare-Metal OS Boot Banner (80-column clean)
     call    print_boot_banner
+    call    hr_print_status             ; build id + "[reload] hot-reload #N" line
 
-    ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
+    ; 7. Batch mode (if prompt= was supplied via kernel cmdline);
+    ;    skipped after a hot reload so a batch cmdline does not re-run
+    cmp     dword [rel g_hr_reloaded], 0
+    jne     .enter_repl
     cmp     dword [rel opt_has_prompt], 0
     je      .enter_repl
 
@@ -293,6 +304,13 @@ kernel_main:
     test    eax, eax
     jnz     .do_reboot
 
+    ; /reload — receive a new kernel over COM1, keep the model in RAM
+    mov     rdi, r12
+    lea     rsi, [rel cmd_reload]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_reload
+
     ; /clear, /new, /reset — reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
@@ -392,6 +410,10 @@ kernel_main:
     mov     rdi, r12
     xor     esi, esi
     call    run_inference
+    jmp     .repl_loop
+
+.do_reload:
+    call    hr_reload                   ; returns only if the image was rejected
     jmp     .repl_loop
 
 .do_reboot:
@@ -939,8 +961,30 @@ print_boot_banner:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
     call    print_model_name
-    mov     edi, 1
+    ; weight type: Q8_0 (v1/v2); v3: Q4_0 / Q4_K (all projections Q4, embedding
+    ; Q8), -mix (some projections Q8), -all (embedding / LM head Q4_0 too)
+    lea     rax, [rel g_ctx]
     lea     rsi, [rel ban_q8]
+    mov     ecx, [rax + CTX_Q4_LAYERS]
+    test    ecx, ecx
+    jz      .quant_str
+    lea     rsi, [rel ban_q4]
+    cmp     dword [rax + CTX_Q4_TYPE], 2
+    jne     .quant_mix
+    lea     rsi, [rel ban_q4k]
+.quant_mix:
+    cmp     ecx, Q4C_ALL
+    je      .quant_emb
+    add     rsi, ban_q4_mix - ban_q4    ; "-mix": some projections kept Q8_0
+.quant_emb:
+    cmp     dword [rax + CTX_Q4_EMBED], 0
+    je      .quant_str
+    lea     rsi, [rel ban_q4_all]       ; embedding / LM head Q4_0 too
+    cmp     dword [rax + CTX_Q4_TYPE], 2
+    jne     .quant_str
+    lea     rsi, [rel ban_q4k_all]
+.quant_str:
+    mov     edi, 1
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -987,7 +1031,7 @@ print_boot_banner:
 ; ----------------------------------------------------------------------------
 ; print_model_name — emit "Qwen3-<size>B" from the loaded .asmbin header.
 ; .asmbin has no GGUF general.name / general.size_label, so the size label is
-; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
+; computed from vocab, dim, n_layers, head/KV dims and the Qwen3 layout
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
 ; ----------------------------------------------------------------------------
 print_model_name:
@@ -1422,13 +1466,21 @@ ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
 ban_qwen3:      db "Qwen3-", 0
 ban_q8:         db " Q8_0 (", 0
+; ban_q4k / ban_q4k_mix must sit at the same distance as ban_q4 / ban_q4_mix
+ban_q4:         db " Q4_0 (", 0
+ban_q4_mix:     db " Q4_0-mix (", 0
+ban_q4_all:     db " Q4_0-all (", 0
+ban_q4k:        db " Q4_K (", 0
+ban_q4k_mix:    db " Q4_K-mix (", 0
+ban_q4k_all:    db " Q4_K-all (", 0
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
-                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
+                db "/reload takes a new kernel over COM1 and keeps the model in RAM", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
@@ -1459,6 +1511,7 @@ bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
 
 cmd_halt:       db "/halt", 0
 cmd_reboot:     db "/reboot", 0
+cmd_reload:     db "/reload", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0

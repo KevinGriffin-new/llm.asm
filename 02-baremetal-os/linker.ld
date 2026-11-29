@@ -11,6 +11,7 @@ PHDRS
 {
     text PT_LOAD FLAGS(5);   /* PF_R | PF_X */
     data PT_LOAD FLAGS(6);   /* PF_R | PF_W */
+    slack PT_LOAD FLAGS(4);  /* PF_R only: hot-reload growth room, see below */
 }
 
 SECTIONS
@@ -46,6 +47,17 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
+
+    /* Hot-reload slack: 1 MiB of never-used address space after the kernel.
+     * Bootloaders place the .asmbin module after the highest loaded byte, so
+     * this pushes the model 1 MiB higher and lets a /reload'ed kernel grow by
+     * up to 1 MiB (code + .bss) without overlapping the model that stays in
+     * RAM. send_kernel.py recognises this segment (PF_R only, no file bytes)
+     * and leaves it out of the image's core_end. */
+    .hr_slack (NOLOAD) : AT(ADDR(.hr_slack))
+    {
+        . = . + 0x100000;
+    } :slack
 
     /DISCARD/ :
     {

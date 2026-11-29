@@ -223,6 +223,19 @@ _start:
 
 .chk_dump:
     mov     rdi, r14
+    lea     rsi, [rel flg_dump_all]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_dump1
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel opt_dump_all], rax
+    jmp     .arg_next
+
+.chk_dump1:
+    mov     rdi, r14
     lea     rsi, [rel flg_dump]
     call    str_eq
     test    eax, eax
@@ -578,6 +591,14 @@ run_tokens:
     call    sys_clock_ns
     mov     [rel tm_prefill_start], rax
 
+    ; Optional: --dump-all-logits writes float32 logits for EVERY prompt position
+    mov     qword [rel dump_all_fd], -1
+    mov     rdi, [rel opt_dump_all]
+    test    rdi, rdi
+    jz      .prefill_init
+    call    sys_openat_wr
+    mov     [rel dump_all_fd], rax
+.prefill_init:
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
@@ -590,7 +611,19 @@ run_tokens:
     xor     edx, edx
     cmp     rax, r12
     sete    dl                          ; compute_logits = (i == n_prompt - 1)
+    cmp     qword [rel dump_all_fd], 0
+    jl      .pf_fwd
+    mov     edx, 1                      ; dump-all: logits at every position
+.pf_fwd:
     call    transformer_forward
+    mov     rdi, [rel dump_all_fd]
+    test    rdi, rdi
+    js      .pf_next
+    mov     rsi, [rbp + CTX_BUF_LOGITS]
+    mov     rdx, [rbp + CTX_VOCAB_SIZE]
+    shl     rdx, 2
+    call    sys_write_all
+.pf_next:
     inc     rbx
     inc     r13
     jmp     .prefill_lp
@@ -953,6 +986,7 @@ flg_temp:       db "--temp", 0
 flg_topp:       db "--topp", 0
 flg_seed:       db "--seed", 0
 flg_dump:       db "--dump-logits", 0
+flg_dump_all:   db "--dump-all-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_h:          db "-h", 0
@@ -1005,6 +1039,7 @@ msg_usage:
     db "  --topp <float>       Top-p threshold when temp > 0 (default: 0.95)", 10
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
+    db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10, 0
 
 section .bss
@@ -1016,6 +1051,8 @@ opt_threads:      resq 1
 opt_ctx_len:      resq 1
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
+opt_dump_all:     resq 1
+dump_all_fd:      resq 1
 opt_rng:          resq 1
 g_chat_pos:       resq 1
 opt_temp:         resd 1
