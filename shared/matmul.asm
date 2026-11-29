@@ -73,6 +73,18 @@ global q8_xq_ptr
 global q8_xs_ptr
 global q8_xsum_ptr
 global matmul_q4k_range
+global g_batch_n
+global q8_xq_batch
+global q8_xs_batch
+global q8_xsum_batch
+global g_batch_out_stride
+global g_batch_xq_base
+global g_batch_xs_base
+global g_batch_xsum_base
+global g_batch_xq_stride
+global g_batch_xs_stride
+global matmul_prepare_batch
+global matmul_batch_end
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -106,6 +118,111 @@ matmul_set_wq4:
 ; rdi = row_ptr, rsi = out, rdx = K (multiple of 32)
 ; Auto-detects v1 FP32 vs v2 FP16 scales via g_fp16_scales.
 ; ----------------------------------------------------------------------------
+; ----------------------------------------------------------------------------
+; void matmul_prepare_batch(const float *x_batch, uint64 K, uint64 n,
+;                           uint64 x_stride, uint64 out_stride)
+; rdi=x_batch, rsi=K, rdx=n, rcx=x_stride (bytes), r8=out_stride (bytes)
+; Quantizes n activation rows into q8_*_batch and arms the batched matmul path.
+; ----------------------------------------------------------------------------
+%if FAST_Q8
+matmul_prepare_batch:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                    ; x_batch
+    mov     r13, rsi                    ; K
+    mov     r14, rdx                    ; n
+    mov     r15, rcx                    ; x_stride
+    mov     [rel g_batch_out_stride], r8
+
+    test    r14, r14
+    jz      .disarm
+    cmp     r14, 8
+    jbe     .n_ok
+    mov     r14, 8
+.n_ok:
+    cmp     r14, 1
+    jbe     .disarm
+
+    lea     rax, [rel q8_xq_batch]
+    mov     [rel g_batch_xq_base], rax
+    lea     rax, [rel q8_xs_batch]
+    mov     [rel g_batch_xs_base], rax
+    lea     rax, [rel q8_xsum_batch]
+    mov     [rel g_batch_xsum_base], rax
+    mov     qword [rel g_batch_xq_stride], Q8_MAX_K
+    mov     qword [rel g_batch_xs_stride], (Q8_MAX_K / 32) * 4
+
+    cld
+    xor     ebx, ebx                    ; j = 0
+.qlp:
+    cmp     rbx, r14
+    jae     .arm
+    mov     rax, rbx
+    imul    rax, r15
+    lea     rdi, [r12 + rax]            ; x[j]
+    mov     rsi, r13                    ; K
+    call    quantize_x_q8_0
+    ; copy q8_xq, q8_xs, q8_xsum into slot j
+    lea     rsi, [rel q8_xq]
+    lea     rdi, [rel q8_xq_batch]
+    mov     rax, rbx
+    imul    rax, rax, Q8_MAX_K
+    add     rdi, rax
+    mov     rcx, r13                    ; K bytes
+    shr     rcx, 3                      ; qwords (K%8==0; actually K%32==0)
+    ; K is bytes of int8 = K, copy K bytes. Use rep movsb after aligning
+    push    rcx
+    mov     rcx, r13
+    rep     movsb
+    pop     rcx
+    lea     rsi, [rel q8_xs]
+    lea     rdi, [rel q8_xs_batch]
+    mov     rax, rbx
+    imul    rax, rax, (Q8_MAX_K / 32) * 4
+    add     rdi, rax
+    mov     rcx, r13
+    shr     rcx, 3                      ; (K/32)*4 = K/8 bytes
+    rep     movsb
+    lea     rsi, [rel q8_xsum]
+    lea     rdi, [rel q8_xsum_batch]
+    mov     rax, rbx
+    imul    rax, rax, (Q8_MAX_K / 32) * 4
+    add     rdi, rax
+    mov     rcx, r13
+    shr     rcx, 3
+    rep     movsb
+    inc     ebx
+    jmp     .qlp
+
+.arm:
+    mov     [rel g_batch_n], r14d
+    jmp     .ret
+
+.disarm:
+    mov     dword [rel g_batch_n], 0
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; void matmul_batch_end(void) — restore single-vector matmul state
+matmul_batch_end:
+    mov     dword [rel g_batch_n], 0
+    lea     rax, [rel q8_xq]
+    mov     [rel q8_xq_ptr], rax
+    lea     rax, [rel q8_xs]
+    mov     [rel q8_xs_ptr], rax
+    lea     rax, [rel q8_xsum]
+    mov     [rel q8_xsum_ptr], rax
+    ret
+%endif
+
 dequant_row_q8_0:
     lea     r8, [rdi + rdx]             ; scales_ptr = row_ptr + K
     mov     rcx, rdx
@@ -315,6 +432,8 @@ quantize_x_q8_0:
 ;   - 100% bit-for-bit identical per row for ANY partitioning (1T..64T)
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_batch_n], 1
+    jg      matmul_range_batch          ; n>1: reuse each weight row across xs
     cmp     dword [rel g_wq4], 0
     jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v3)
     push    rbx
@@ -330,8 +449,8 @@ matmul_q8_0_range:
 
     lea     rdx, [rdx + r8 * 4]         ; rdx = out_ptr = out + r0 * 4
     vpbroadcastw ymm15, [rel q8_one16]  ; 16x int16(1)
-    lea     r11, [rel q8_xq]
-    lea     rbp, [rel q8_xs]
+    mov     r11, [rel q8_xq_ptr]
+    mov     rbp, [rel q8_xs_ptr]
     mov     r15, rcx                    ; r15 = K
     mov     r13, rcx
     and     r13, -128                   ; r13 = K_128 = K & ~127
@@ -611,8 +730,8 @@ matmul_q4_0_range:
     vpbroadcastw ymm15, [rel q8_one16]
     vpbroadcastb ymm14, [rel q4_mask0f]
     vpbroadcastb ymm13, [rel q4_eight]
-    lea     r11, [rel q8_xq]
-    lea     rbp, [rel q8_xs]
+    mov     r11, [rel q8_xq_ptr]
+    mov     rbp, [rel q8_xs_ptr]
     mov     r15, rcx                    ; K
     mov     r13, rcx
     and     r13, -128                   ; K_128
@@ -742,9 +861,9 @@ matmul_q4k_range:
     lea     rdx, [rdx + r8 * 4]         ; out_ptr
     vpbroadcastw ymm15, [rel q8_one16]
     vpbroadcastb ymm14, [rel q4_mask0f]
-    lea     r11, [rel q8_xq]
-    lea     rbp, [rel q8_xs]
-    lea     r13, [rel q8_xsum]
+    mov     r11, [rel q8_xq_ptr]
+    mov     rbp, [rel q8_xs_ptr]
+    mov     r13, [rel q8_xsum_ptr]
     mov     r15, rcx                    ; K
     mov     r14, rcx
     shr     r14, 4
@@ -834,6 +953,398 @@ align 16
     pop     rbp
     pop     rbx
     ret
+
+; ----------------------------------------------------------------------------
+; matmul_range_batch — parallel-safe batched matmul.
+; Each thread already owns [r0, r1). For every row, all n x's are evaluated
+; so the weight row stays in L1. g_batch_* are read-only here; workers never
+; store to q8_xq_ptr / q8_xs_ptr / q8_xsum_ptr / g_batch_n.
+; Same ABI as matmul_q8_0_range: rdi=W, rdx=out, rcx=K, r8=r0, r9=r1.
+; ----------------------------------------------------------------------------
+matmul_range_batch:
+    cmp     dword [rel g_wq4], 2
+    je      matmul_q4k_range_batch
+    cmp     dword [rel g_wq4], 1
+    je      matmul_q4_0_range_batch
+    jmp     matmul_q8_range_batch
+
+; Shared prelude: rows_left, out0 = out+r0*4. ZF if no rows.
+; Stack: 6 pushes (48) + 56 + ret (8) = 112, 16-aligned for AVX.
+;   [rsp+0]  out_row   (vector 0, current row)
+;   [rsp+8]  n
+;   [rsp+16] w_cur
+;   [rsp+24] j
+;   [rsp+32] kernel scratch (K/2 or is_fp16)
+;   [rsp+40] rows_left
+%macro BATCH_PRELUDE 0
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56
+    mov     rsi, r9
+    sub     rsi, r8
+    jle     .batch_empty
+    lea     rdx, [rdx + r8 * 4]
+    mov     [rsp + 0], rdx
+    mov     eax, [rel g_batch_n]
+    mov     [rsp + 8], rax
+    mov     [rsp + 40], rsi
+%endmacro
+
+%macro BATCH_EPILOGUE 0
+.batch_empty:
+    add     rsp, 56
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endmacro
+
+; Load xq / xs / out for activation j into r11 / rbp / rdx. Does not touch r13
+; (Q8 and Q4_0 keep K_128 there).
+%macro BATCH_SELECT_J_QX 0
+    mov     eax, [rsp + 24]
+    mov     r11, rax
+    imul    r11, [rel g_batch_xq_stride]
+    add     r11, [rel g_batch_xq_base]
+    mov     rbp, rax
+    imul    rbp, [rel g_batch_xs_stride]
+    add     rbp, [rel g_batch_xs_base]
+    imul    rax, [rel g_batch_out_stride]
+    add     rax, [rsp + 0]
+    mov     rdx, rax
+%endmacro
+
+; Same, and also r13 = xsum (Q4_K min-term).
+%macro BATCH_SELECT_J_Q4K 0
+    mov     eax, [rsp + 24]
+    mov     r11, rax
+    imul    r11, [rel g_batch_xq_stride]
+    add     r11, [rel g_batch_xq_base]
+    mov     rbp, rax
+    imul    rbp, [rel g_batch_xs_stride]
+    mov     r13, rbp
+    add     rbp, [rel g_batch_xs_base]
+    add     r13, [rel g_batch_xsum_base]
+    imul    rax, [rel g_batch_out_stride]
+    add     rax, [rsp + 0]
+    mov     rdx, rax
+%endmacro
+
+; ============================================================================
+; Q4_K batched range
+; ============================================================================
+matmul_q4k_range_batch:
+    BATCH_PRELUDE
+    vpbroadcastw ymm15, [rel q8_one16]
+    vpbroadcastb ymm14, [rel q4_mask0f]
+    mov     r15, rcx                    ; K
+    mov     r14, rcx
+    shr     r14, 4
+    mov     rax, rcx
+    shr     rax, 1
+    add     r14, rax                    ; row_stride
+    mov     [rsp + 32], rax             ; K/2 header offset
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi                    ; w_cur
+    mov     [rsp + 16], rax
+
+.row:
+    mov     rax, [rsp + 16]
+    lea     r12, [rax + r14]            ; w_next
+    mov     qword [rsp + 24], 0         ; j = 0
+.jlp:
+    mov     eax, [rsp + 24]
+    cmp     rax, [rsp + 8]
+    jae     .next_row
+    BATCH_SELECT_J_Q4K
+    mov     rax, [rsp + 16]             ; w_cur
+    mov     rcx, [rsp + 32]             ; K/2
+    lea     r8,  [rax + rcx]            ; headers
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm12, ymm12, ymm12
+    xor     ebx, ebx
+    xor     r10d, r10d
+    xor     r9d, r9d
+    xor     edi, edi
+.sb:
+    Q8_PREFETCH [r8 + r10]
+    Q8_PREFETCH [r8 + r10 + 64]
+    vmovd      xmm8, dword [r8 + r9]
+    vcvtph2ps  xmm8, xmm8
+    vpmovzxbd  ymm9, qword [r8 + r9 + 4]
+    vpbroadcastd ymm10, dword [r8 + r9 + 12]
+    vpsrlvd    ymm11, ymm10, [rel q4k_sh_sc]
+    vpsrlvd    ymm10, ymm10, [rel q4k_sh_m]
+    vpand      ymm11, ymm11, [rel q4k_dw3]
+    vpand      ymm10, ymm10, [rel q4k_dw3]
+    vpslld     ymm11, ymm11, 4
+    vpslld     ymm10, ymm10, 4
+    vpand      ymm6, ymm9, ymm14
+    vpsrld     ymm7, ymm9, 4
+    vpor       ymm6, ymm6, ymm11
+    vpor       ymm7, ymm7, ymm10
+    vcvtdq2ps  ymm6, ymm6
+    vcvtdq2ps  ymm7, ymm7
+    vbroadcastss ymm9, xmm8
+    vmovshdup  xmm10, xmm8
+    vbroadcastss ymm10, xmm10
+    vmulps     ymm6, ymm6, ymm9
+    vmulps     ymm6, ymm6, [rbp + rdi]
+    vmulps     ymm7, ymm7, ymm10
+    vfmadd231ps ymm12, ymm7, [r13 + rdi]
+    vperm2f128 ymm4, ymm6, ymm6, 0x00
+    vperm2f128 ymm5, ymm6, ymm6, 0x11
+    Q4K_GROUP 0,  0,   ymm4, 0x00, 0x55, ymm0, ymm1
+    Q4K_GROUP 32, 64,  ymm4, 0xAA, 0xFF, ymm2, ymm3
+    Q4K_GROUP 64, 128, ymm5, 0x00, 0x55, ymm0, ymm1
+    Q4K_GROUP 96, 192, ymm5, 0xAA, 0xFF, ymm2, ymm3
+    add     rbx, 256
+    add     r10, 128
+    add     r9, 16
+    add     rdi, 32
+    cmp     rbx, r15
+    jb      .sb
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vsubps  ymm0, ymm0, ymm12
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+    vmovss  [rdx], xmm0
+    inc     qword [rsp + 24]
+    jmp     .jlp
+.next_row:
+    add     qword [rsp + 0], 4
+    mov     [rsp + 16], r12
+    dec     qword [rsp + 40]
+    jnz     .row
+    BATCH_EPILOGUE
+
+; ============================================================================
+; Q8_0 batched range (v1 fp32 scales or v2 fp16 scales)
+; ============================================================================
+matmul_q8_range_batch:
+    BATCH_PRELUDE
+    vpbroadcastw ymm15, [rel q8_one16]
+    mov     r15, rcx                    ; K
+    mov     r13, rcx
+    and     r13, -128                   ; K_128
+    cmp     dword [rel g_fp16_scales], 0
+    jne     .f16_stride
+    mov     r14, rcx
+    shr     r14, 3
+    add     r14, rcx                    ; row_stride fp32
+    jmp     .w_setup
+.f16_stride:
+    mov     r14, rcx
+    shr     r14, 4
+    add     r14, rcx                    ; row_stride fp16
+.w_setup:
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi
+    mov     [rsp + 16], rax
+    mov     eax, [rel g_fp16_scales]
+    mov     [rsp + 32], rax             ; is_fp16
+
+.row:
+    mov     rax, [rsp + 16]
+    lea     r12, [rax + r14]
+    mov     qword [rsp + 24], 0
+.jlp:
+    mov     eax, [rsp + 24]
+    cmp     rax, [rsp + 8]
+    jae     .next_row
+    BATCH_SELECT_J_QX
+    mov     rax, [rsp + 16]
+    lea     r8, [rax + r15]             ; s_cur
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     ebx, ebx
+    xor     r9d, r9d
+    test    r13, r13
+    jz      .chk_tail
+    cmp     qword [rsp + 32], 0
+    jne     .blk4_f16
+.blk4_f32:
+    vmovups    xmm12, [r8 + r9]
+    vmulps     xmm12, xmm12, [rbp + r9]
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    INT8_1ROW_4BLK
+    add     rbx, 128
+    add     r9, 16
+    cmp     rbx, r13
+    jb      .blk4_f32
+    jmp     .chk_tail
+.blk4_f16:
+    vmovq      xmm12, qword [r8 + r9]
+    vcvtph2ps  xmm12, xmm12
+    vmulps     xmm12, xmm12, [rbp + r9*2]
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    INT8_1ROW_4BLK
+    add     rbx, 128
+    add     r9, 8
+    cmp     rbx, r13
+    jb      .blk4_f16
+.chk_tail:
+    cmp     qword [rsp + 32], 0
+    jne     .tail_f16
+.tail_f32:
+    cmp     rbx, r15
+    jae     .red
+    vmovdqa    ymm4, [r11 + rbx]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx]
+    vpsignb    ymm6, ymm6, ymm4
+    vpmaddubsw ymm6, ymm5, ymm6
+    vpmaddwd   ymm6, ymm6, ymm15
+    vcvtdq2ps  ymm6, ymm6
+    vmovss     xmm8, [r8 + r9]
+    vmulss     xmm8, xmm8, [rbp + r9]
+    vbroadcastss ymm8, xmm8
+    vfmadd231ps ymm0, ymm6, ymm8
+    add     rbx, 32
+    add     r9, 4
+    jmp     .tail_f32
+.tail_f16:
+    cmp     rbx, r15
+    jae     .red
+    vmovdqa    ymm4, [r11 + rbx]
+    vpabsb     ymm5, ymm4
+    vmovdqu    ymm6, [rax + rbx]
+    vpsignb    ymm6, ymm6, ymm4
+    vpmaddubsw ymm6, ymm5, ymm6
+    vpmaddwd   ymm6, ymm6, ymm15
+    vcvtdq2ps  ymm6, ymm6
+    movzx      ecx, word [r8 + r9]
+    vmovd      xmm8, ecx
+    vcvtph2ps  xmm8, xmm8
+    vmulss     xmm8, xmm8, [rbp + r9*2]
+    vbroadcastss ymm8, xmm8
+    vfmadd231ps ymm0, ymm6, ymm8
+    add     rbx, 32
+    add     r9, 2
+    jmp     .tail_f16
+.red:
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+    vmovss  [rdx], xmm0
+    inc     qword [rsp + 24]
+    jmp     .jlp
+.next_row:
+    add     qword [rsp + 0], 4
+    mov     [rsp + 16], r12
+    dec     qword [rsp + 40]
+    jnz     .row
+    BATCH_EPILOGUE
+
+; ============================================================================
+; Q4_0 batched range
+; ============================================================================
+matmul_q4_0_range_batch:
+    BATCH_PRELUDE
+    vpbroadcastw ymm15, [rel q8_one16]
+    vpbroadcastb ymm14, [rel q4_mask0f]
+    vpbroadcastb ymm13, [rel q4_eight]
+    mov     r15, rcx                    ; K
+    mov     r13, rcx
+    and     r13, -128                   ; K_128
+    mov     r14, rcx
+    shr     r14, 4
+    mov     rax, rcx
+    shr     rax, 1
+    add     r14, rax                    ; row_stride = K/2 + K/16
+    mov     [rsp + 32], rax             ; K/2
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi
+    mov     [rsp + 16], rax
+
+.row:
+    mov     rax, [rsp + 16]
+    lea     r12, [rax + r14]
+    mov     qword [rsp + 24], 0
+.jlp:
+    mov     eax, [rsp + 24]
+    cmp     rax, [rsp + 8]
+    jae     .next_row
+    BATCH_SELECT_J_QX
+    mov     rax, [rsp + 16]
+    mov     rcx, [rsp + 32]             ; K/2
+    lea     r8,  [rax + rcx]
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     ebx, ebx
+    xor     r9d, r9d
+    xor     r10d, r10d
+    test    r13, r13
+    jz      .tail
+.blk4:
+    Q8_PREFETCH [r8 + r10]
+    vmovq      xmm12, qword [r8 + r9]
+    vcvtph2ps  xmm12, xmm12
+    vmulps     xmm12, xmm12, [rbp + r9*2]
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    Q4_GROUP r10, rbx, 0x00, 0x55, ymm0, ymm1
+    Q4_GROUP r10 + 32, rbx + 64, 0xAA, 0xFF, ymm2, ymm3
+    add     rbx, 128
+    add     r9, 8
+    add     r10, 64
+    cmp     rbx, r13
+    jb      .blk4
+.tail:
+    cmp     rbx, r15
+    jae     .red
+    vmovd      xmm12, dword [r8 + r9]
+    vcvtph2ps  xmm12, xmm12
+    vmovsd     xmm9, qword [rbp + r9*2]
+    vmulps     xmm12, xmm12, xmm9
+    vinsertf128 ymm12, ymm12, xmm12, 1
+    Q4_GROUP r10, rbx, 0x00, 0x55, ymm0, ymm1
+    add     rbx, 64
+    add     r9, 4
+    add     r10, 32
+    jmp     .tail
+.red:
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vhaddps ymm0, ymm0, ymm0
+    vhaddps ymm0, ymm0, ymm0
+    vextractf128 xmm1, ymm0, 1
+    vaddss  xmm0, xmm0, xmm1
+    vmovss  [rdx], xmm0
+    inc     qword [rsp + 24]
+    jmp     .jlp
+.next_row:
+    add     qword [rsp + 0], 4
+    mov     [rsp + 16], r12
+    dec     qword [rsp + 40]
+    jnz     .row
+    BATCH_EPILOGUE
+
 
 ; Dispatch for matmul_q8_0_range when g_wq4 != 0: 1 = Q4_0, 2 = Q4_K
 matmul_q4_dispatch:
@@ -1190,11 +1701,23 @@ align 32
 q4k_sh_sc:    dd 0, 2, 4, 6, 8, 10, 12, 14
 q4k_sh_m:     dd 16, 18, 20, 22, 24, 26, 28, 30
 q4k_dw3:      times 8 dd 3
+%endif
+
+section .data
 align 8
-q8_xq_ptr:    dq q8_xq                  ; for unit tests (test_q4)
+%if FAST_Q8
+q8_xq_ptr:    dq q8_xq                  ; writable; tests and batch kernels
 q8_xs_ptr:    dq q8_xs
 q8_xsum_ptr:  dq q8_xsum
 %endif
+g_batch_n:          dd 0                ; 0 or 1 = single-x path
+g_batch_pad:        dd 0
+g_batch_out_stride: dq 0
+g_batch_xq_base:    dq 0
+g_batch_xs_base:    dq 0
+g_batch_xsum_base:  dq 0
+g_batch_xq_stride:  dq 0
+g_batch_xs_stride:  dq 0
 
 section .bss
 alignb 64
@@ -1207,4 +1730,11 @@ alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
 alignb 64
 q8_xsum:      resb (Q8_MAX_K / 32) * 4
+; Packed quantized activations for a speculative / prefill tile (n <= 8)
+alignb 64
+q8_xq_batch:   resb 8 * Q8_MAX_K
+alignb 64
+q8_xs_batch:   resb 8 * (Q8_MAX_K / 32) * 4
+alignb 64
+q8_xsum_batch: resb 8 * (Q8_MAX_K / 32) * 4
 %endif

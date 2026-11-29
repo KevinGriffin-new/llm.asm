@@ -169,4 +169,12 @@
 %define Q4C_ALL             15
 %define CTX_Q4_TYPE         384         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
 %define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
-%define CTX_SIZE            392
+%define CTX_BUF_BATCH       392         ; scratch for batched verify / prefill tile
+%define CTX_BATCH_CAP       400         ; uint64: max positions in CTX_BUF_BATCH
+%define CTX_SIZE            408
+
+; --- Speculative decoding ---
+%define SPEC_BATCH_MAX      8           ; k+1 verify window (default k=4)
+%define SPEC_K_DEFAULT      4
+%define SPEC_K_MIN          1
+%define SPEC_K_MAX          7           ; verify uses k+1 <= SPEC_BATCH_MAX

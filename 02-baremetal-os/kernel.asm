@@ -46,7 +46,12 @@ extern mem_init
 extern smp_init
 extern tp_shutdown
 extern model_init
+extern model_set_ctx
 extern transformer_forward
+extern transformer_forward_batch
+extern g_ctx_draft
+extern g_fwd_batch_logits
+extern g_fwd_batch_stride
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -114,6 +119,11 @@ kernel_main:
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
     mov     qword [rel opt_rng], 42
+    mov     dword [rel opt_spec], 2     ; 2 = auto (on if a draft model loads)
+    mov     qword [rel opt_spec_k], SPEC_K_DEFAULT
+    mov     dword [rel g_draft_loaded], 0
+    mov     qword [rel g_spec_proposed], 0
+    mov     qword [rel g_spec_accepted], 0
 
     ; Copy & parse Multiboot cmdline if present (flags bit 2 = 0x04)
     mov     eax, [r12 + MBI_FLAGS]
@@ -157,14 +167,49 @@ kernel_main:
     sub     r15, r13                    ; r15 = mod_size
     mov     [rel g_mod_size], r15
 
+    ; Optional second Multiboot module = draft model (or reserved with the first)
+    mov     qword [rel g_mod2_start], 0
+    mov     qword [rel g_mod2_end], 0
+    mov     qword [rel g_mod2_size], 0
+    mov     eax, [r12 + MBI_MODS_COUNT]
+    cmp     eax, 2
+    jb      .mod_span
+    mov     eax, [r12 + MBI_MODS_ADDR]
+    add     rax, 16                     ; second mb_module_t
+    mov     r8d, [rax + MB_MOD_START]
+    mov     r9d, [rax + MB_MOD_END]
+    cmp     r9, r8
+    jbe     .mod_span
+    cmp     dword [r8 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .mod_span
+    mov     [rel g_mod2_start], r8
+    mov     [rel g_mod2_end], r9
+    sub     r9, r8
+    mov     [rel g_mod2_size], r9
+
+.mod_span:
+    ; Reserve the closed interval covering every loaded module
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     r8, [rel g_mod2_start]
+    test    r8, r8
+    jz      .mem_init
+    cmp     r8, rsi
+    jae     .span_hi
+    mov     rsi, r8
+.span_hi:
+    mov     rax, [rel g_mod2_end]
+    cmp     rax, rdx
+    jbe     .mem_init
+    mov     rdx, rax
+
+.mem_init:
     ; Verify ASML magic in physical RAM before anything else
     cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_magic
 
     ; 3. Initialize bare-metal physical memory bump allocator
     mov     rdi, r12
-    mov     rsi, r13
-    mov     rdx, r14
     call    mem_init
     test    rax, rax
     js      .err_oom
@@ -174,13 +219,37 @@ kernel_main:
     call    smp_init
     mov     [rel g_active_cores], rax
 
-    ; 5. Bind Qwen3 model zero-copy & allocate KV-cache / scratch arena
+    ; 5. Bind target Qwen3 model zero-copy & allocate KV-cache / scratch arena
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
     mov     rdx, [rel opt_ctx_len]      ; max_seq_override
     call    model_init
     test    rax, rax
     js      .err_model
+
+    ; 5b. Draft model: second module, or the same weights if spec=1 (self-draft)
+    mov     rdi, [rel g_mod2_start]
+    mov     rsi, [rel g_mod2_size]
+    test    rdi, rdi
+    jnz     .load_draft
+    cmp     dword [rel opt_spec], 1
+    jne     .draft_done                 ; auto/off: no self-draft unless requested
+    mov     rdi, r13
+    mov     rsi, r15
+.load_draft:
+    call    load_draft_model
+    cmp     dword [rel g_draft_loaded], 0
+    je      .draft_done
+    cmp     dword [rel opt_spec], 2     ; auto -> on
+    jne     .draft_done
+    mov     dword [rel opt_spec], 1
+.draft_done:
+    cmp     dword [rel opt_spec], 2
+    jne     .spec_resolved
+    mov     dword [rel opt_spec], 0
+.spec_resolved:
 
     ; Capture boot-ready timestamp (from _start to model+SMP ready)
     call    timer_ns
@@ -379,7 +448,7 @@ kernel_main:
     lea     rsi, [rel cmd_bench]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_spec
     mov     r13, [rel opt_max_tok]
     mov     r14d, [rel opt_single_turn]
     mov     qword [rel opt_max_tok], 64
@@ -391,6 +460,122 @@ kernel_main:
     mov     [rel opt_max_tok], r13
     mov     [rel opt_single_turn], r14d
     mov     qword [rel g_chat_pos], 0
+    jmp     .repl_loop
+
+.chk_spec:
+    ; /spec, /spec on, /spec off, /spec k N
+    mov     eax, [r12]
+    cmp     eax, 0x6570732F             ; '/spe'
+    jne     .chk_help
+    cmp     byte [r12 + 4], 'c'
+    jne     .chk_help
+    mov     al, [r12 + 5]
+    test    al, al
+    jz      .spec_status
+    cmp     al, ' '
+    je      .spec_args
+    cmp     al, 9
+    jne     .chk_help
+.spec_args:
+    lea     r13, [r12 + 6]
+.spec_skip:
+    mov     al, [r13]
+    cmp     al, ' '
+    je      .spec_adv
+    cmp     al, 9
+    je      .spec_adv
+    jmp     .spec_arg0
+.spec_adv:
+    inc     r13
+    jmp     .spec_skip
+.spec_arg0:
+    mov     al, [r13]
+    test    al, al
+    jz      .spec_status
+    ; "on"
+    cmp     al, 'o'
+    jne     .spec_chk_off
+    cmp     byte [r13 + 1], 'n'
+    jne     .spec_chk_off
+    mov     al, [r13 + 2]
+    test    al, al
+    jz      .spec_on
+    cmp     al, ' '
+    je      .spec_on
+    jmp     .spec_chk_k
+.spec_on:
+    cmp     dword [rel g_draft_loaded], 0
+    jne     .spec_on_ok
+    mov     rdi, [rel g_mod_start]
+    mov     rsi, [rel g_mod_size]
+    call    load_draft_model
+    cmp     dword [rel g_draft_loaded], 0
+    je      .spec_no_draft
+.spec_on_ok:
+    mov     dword [rel opt_spec], 1
+    jmp     .spec_status
+.spec_no_draft:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_spec_nodraft]
+    call    write_cstr
+    jmp     .repl_loop
+.spec_chk_off:
+    cmp     byte [r13], 'o'
+    jne     .spec_chk_k
+    cmp     byte [r13 + 1], 'f'
+    jne     .spec_chk_k
+    cmp     byte [r13 + 2], 'f'
+    jne     .spec_chk_k
+    mov     dword [rel opt_spec], 0
+    jmp     .spec_status
+.spec_chk_k:
+    cmp     byte [r13], 'k'
+    jne     .spec_status
+    inc     r13
+.spec_k_skip:
+    mov     al, [r13]
+    cmp     al, ' '
+    je      .spec_k_adv
+    cmp     al, 9
+    je      .spec_k_adv
+    cmp     al, '='
+    je      .spec_k_adv
+    jmp     .spec_k_parse
+.spec_k_adv:
+    inc     r13
+    jmp     .spec_k_skip
+.spec_k_parse:
+    mov     rdi, r13
+    call    parse_u64
+    cmp     rax, SPEC_K_MIN
+    jae     .spec_k_hi
+    mov     eax, SPEC_K_MIN
+.spec_k_hi:
+    cmp     rax, SPEC_K_MAX
+    jbe     .spec_k_store
+    mov     eax, SPEC_K_MAX
+.spec_k_store:
+    mov     [rel opt_spec_k], rax
+.spec_status:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_spec_off]
+    cmp     dword [rel opt_spec], 1
+    jne     .spec_msg
+    cmp     dword [rel g_draft_loaded], 0
+    je      .spec_msg
+    lea     rsi, [rel msg_spec_on]
+.spec_msg:
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_spec_k]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_close_nl]
+    call    write_cstr
     jmp     .repl_loop
 
 .chk_help:
@@ -474,6 +659,8 @@ run_inference:
     sub     rsp, 8                      ; 6 pushes + 8 + ret(8) = 64 -> 16B aligned
 
     mov     [rel cur_show_ttft], esi
+    mov     qword [rel g_spec_proposed], 0
+    mov     qword [rel g_spec_accepted], 0
     lea     rbp, [rel g_ctx]
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
@@ -545,6 +732,9 @@ run_inference:
     jmp     .prefill_lp
 
 .prefill_done:
+    mov     rdi, r12                    ; n_prompt
+    call    prefill_draft_prompt
+
     call    timer_ns
     mov     [rel tm_prefill_end], rax
 
@@ -587,15 +777,11 @@ run_inference:
     cmp     r13, [rbp + CTX_MAX_SEQ]
     jae     .decode_done
 
-    mov     rdi, r14
-    mov     rsi, r13
-    mov     edx, 1
-    call    transformer_forward
-    inc     r13
-
-    call    pick_next_token
-    mov     r14, rax
-    jmp     .decode_lp
+    ; Speculative path (greedy only) or a single target forward
+    call    spec_try_step
+    test    eax, eax
+    jnz     .decode_lp                  ; eax=1: produced next token, continue
+    jmp     .decode_done                ; eax=0: hit EOS / cap inside a spec cycle
 
 .decode_done_unfed:
     mov     dword [rsp], 1              ; r14 was emitted on max_tok hit, not yet forwarded
@@ -619,7 +805,7 @@ run_inference:
     mov     rdi, r14
     mov     rsi, r13
     xor     edx, edx                    ; compute_logits = 0
-    call    transformer_forward
+    call    fwd_both
     inc     r13
 
 .close_eot:
@@ -632,12 +818,12 @@ run_inference:
     mov     edi, TOK_IM_END
     mov     rsi, r13
     xor     edx, edx
-    call    transformer_forward
+    call    fwd_both
     inc     r13
     mov     edi, TOK_NL
     mov     rsi, r13
     xor     edx, edx
-    call    transformer_forward
+    call    fwd_both
     inc     r13
 .save_chat_pos:
     mov     [rel g_chat_pos], r13
@@ -754,6 +940,43 @@ run_inference:
     lea     rsi, [rel msg_nl]
     call    write_cstr
 
+    ; Speculative-decoding acceptance line (only if we drafted any tokens)
+    mov     rax, [rel g_spec_proposed]
+    test    rax, rax
+    jz      .chk_ttft
+    mov     edi, 1
+    lea     rsi, [rel msg_spec]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_spec_accepted]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_spec_proposed]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_spec_mid]
+    call    write_cstr
+    ; accept % = 100 * accepted / proposed
+    vcvtsi2sd xmm0, xmm0, qword [rel g_spec_accepted]
+    vmulsd  xmm0, xmm0, [rel d_100]
+    vcvtsi2sd xmm1, xmm1, qword [rel g_spec_proposed]
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_spec_pct]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_spec_k]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_close_nl]
+    call    write_cstr
+
+.chk_ttft:
     ; Optional boot-to-first-token line (batch mode)
     cmp     dword [rel cur_show_ttft], 0
     je      .done
@@ -1017,6 +1240,44 @@ print_boot_banner:
     lea     rsi, [rel msg_close_nl]
     call    write_cstr
 
+    cmp     dword [rel g_draft_loaded], 0
+    je      .ban_end
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_draft]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_draft_self]
+    mov     rax, [rel g_mod2_size]
+    test    rax, rax
+    jz      .ban_draft_sz
+    lea     rsi, [rel ban_draft_mod]
+.ban_draft_sz:
+    call    write_cstr
+    mov     rax, [rel g_mod2_size]
+    test    rax, rax
+    jnz     .ban_draft_mb
+    mov     rax, [rel g_mod_size]
+.ban_draft_mb:
+    add     rax, 524288
+    shr     rax, 20
+    mov     edi, 1
+    mov     rsi, rax
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel ban_draft_tail]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_spec_k]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_close_nl]
+    call    write_cstr
+
+.ban_end:
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -1193,11 +1454,366 @@ read_cpu_brand:
     ret
 
 ; ============================================================================
+; Draft-model load, prefill, and speculative verify
+; ============================================================================
+
+; int64 load_draft_model(const void *base in rdi, uint64 size in rsi)
+; Initializes g_ctx_draft from an already-resident .asmbin (second module or
+; a second arena sharing the target's weights). Restores g_ctx on every path.
+; Returns 0 on success, -1 on failure (and leaves g_draft_loaded = 0).
+load_draft_model:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, rsi
+    test    r12, r12
+    jz      .fail
+    test    r13, r13
+    jz      .fail
+    cmp     dword [r12 + HDR_MAGIC], ASMBIN_MAGIC
+    jne     .fail
+    lea     rdi, [rel g_ctx_draft]
+    call    model_set_ctx
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, [rel opt_ctx_len]
+    call    model_init
+    mov     rbx, rax
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
+    test    rbx, rbx
+    js      .fail
+    mov     dword [rel g_draft_loaded], 1
+    xor     eax, eax
+    jmp     .ret
+.fail:
+    mov     dword [rel g_draft_loaded], 0
+    mov     eax, -1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; void prefill_draft_prompt(void)
+; Replays the prompt tokens already prefilled on the target onto the draft
+; KV cache. Called from run_inference while r12 = n_prompt and g_chat_pos
+; is still the start of this turn (it is only written back after decode).
+; rdi = n_prompt, g_chat_pos = start of this turn
+prefill_draft_prompt:
+    cmp     dword [rel g_draft_loaded], 0
+    je      .ret
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rdi
+    test    r12, r12
+    jz      .out
+    lea     rax, [rel g_ctx]
+    mov     r14, [rax + CTX_BUF_PROMPT]
+    mov     r13, [rel g_chat_pos]
+    lea     rdi, [rel g_ctx_draft]
+    call    model_set_ctx
+    xor     ebx, ebx
+.lp:
+    cmp     rbx, r12
+    jae     .done
+    mov     edi, [r14 + rbx*4]
+    mov     rsi, r13
+    xor     edx, edx
+    call    transformer_forward
+    inc     rbx
+    inc     r13
+    jmp     .lp
+.done:
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
+.out:
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+; void fwd_both(uint32 tok, uint64 pos, int compute_logits)
+; Forwards on the target, then (logits=0) on the draft if it is loaded.
+fwd_both:
+    push    rdi
+    push    rsi
+    push    rdx
+    call    transformer_forward
+    cmp     dword [rel g_draft_loaded], 0
+    je      .out
+    lea     rdi, [rel g_ctx_draft]
+    call    model_set_ctx
+    mov     rdi, [rsp + 16]             ; wait: 3 pushes, [rsp]=rdx, +8=rsi, +16=rdi
+    ; I pushed rdi, rsi, rdx so [rsp]=saved rdx, +8=rsi, +16=rdi
+    mov     rdi, [rsp + 16]
+    mov     rsi, [rsp + 8]
+    xor     edx, edx
+    call    transformer_forward
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
+.out:
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    ret
+
+; uint64 spec_try_step(void)
+; In (run_inference registers): r14=y0 already emitted, r13=pos of y0,
+;   r15=n_gen, rbx=max_tok, rbp=g_ctx.
+; Out: eax=1 and r14/r13/r15 updated to the next token to emit (decode_lp);
+;      eax=0 if decoding should stop (EOS / cap handled here).
+; Preserves rbx, rbp. Uses greedy argmax only; falls back to one target
+; forward if speculation is off, temp!=0, or k cannot be at least 1.
+spec_try_step:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                     ; 6*8+40+8=96
+    ; [rsp+0] k, [rsp+8] accepted, [rsp+16] orig_pos, [rsp+24] correction
+
+    ; Conditions for speculation
+    cmp     dword [rel opt_spec], 1
+    jne     .regular
+    cmp     dword [rel g_draft_loaded], 0
+    je      .regular
+    vmovss  xmm0, [rel opt_temp]
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    ja      .regular                    ; sampling: not yet supported
+
+    mov     r12, [rel opt_spec_k]       ; k
+    ; Clamp so y0 plus k draft tokens stay inside the context and max_tok
+    ; Room in context after writing y0: max_seq - (pos+1)
+    lea     rax, [rel g_ctx]
+    mov     rcx, [rax + CTX_MAX_SEQ]
+    sub     rcx, r13
+    dec     rcx                         ; remaining after y0
+    cmp     rcx, r12
+    jae     .k_tok
+    mov     r12, rcx
+.k_tok:
+    mov     rcx, rbx
+    sub     rcx, r15                    ; remaining emits after y0 already counted
+    cmp     rcx, r12
+    jae     .k_ok
+    mov     r12, rcx
+.k_ok:
+    cmp     r12, 1
+    jb      .regular
+    mov     [rsp + 0], r12
+    mov     [rsp + 16], r13
+
+    ; y0
+    lea     rax, [rel spec_toks]
+    mov     [rax], r14d
+
+    ; Draft y1..yk
+    lea     rdi, [rel g_ctx_draft]
+    call    model_set_ctx
+    mov     r8, r14                     ; current tok
+    mov     r9, r13                     ; current pos
+    xor     r12d, r12d
+    inc     r12                         ; i = 1
+.draft_lp:
+    cmp     r12, [rsp + 0]
+    ja      .draft_done
+    mov     rdi, r8
+    mov     rsi, r9
+    mov     edx, 1
+    push    r8
+    push    r9
+    call    transformer_forward
+    pop     r9
+    pop     r8
+    inc     r9
+    lea     rax, [rel g_ctx_draft]
+    mov     rdi, [rax + CTX_BUF_LOGITS]
+    mov     rsi, [rax + CTX_VOCAB_SIZE]
+    push    r8
+    push    r9
+    call    argmax_f32
+    pop     r9
+    pop     r8
+    mov     r8, rax
+    lea     rcx, [rel spec_toks]
+    mov     [rcx + r12*4], eax
+    inc     r12
+    jmp     .draft_lp
+.draft_done:
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
+
+    ; Batched target verify of y0..yk (k+1 tokens)
+    lea     rdi, [rel spec_toks]
+    mov     rsi, [rsp + 0]
+    inc     rsi                         ; k+1
+    mov     rdx, [rsp + 16]
+    mov     ecx, 1
+    call    transformer_forward_batch
+    mov     rax, [rsp + 0]
+    add     [rel g_spec_proposed], rax
+
+    ; Greedy accept the longest matching prefix of y1..yk
+    xor     r12d, r12d                  ; i = 0 (compare logits[i] vs y_{i+1})
+    mov     qword [rsp + 8], 0          ; accepted
+.accept_lp:
+    cmp     r12, [rsp + 0]
+    jae     .all_match
+    mov     rdi, [rel g_fwd_batch_logits]
+    mov     rax, r12
+    imul    rax, [rel g_fwd_batch_stride]
+    add     rdi, rax
+    lea     rax, [rel g_ctx]
+    mov     rsi, [rax + CTX_VOCAB_SIZE]
+    push    r12
+    call    argmax_f32
+    pop     r12
+    lea     rcx, [rel spec_toks]
+    inc     r12
+    cmp     eax, [rcx + r12*4]
+    jne     .mismatch
+    inc     qword [rsp + 8]             ; accepted++
+    jmp     .accept_lp
+.mismatch:
+    mov     [rsp + 24], rax             ; correction
+    jmp     .emit
+.all_match:
+    ; bonus token from logits[k]
+    mov     rdi, [rel g_fwd_batch_logits]
+    mov     rax, [rsp + 0]
+    imul    rax, [rel g_fwd_batch_stride]
+    add     rdi, rax
+    lea     rax, [rel g_ctx]
+    mov     rsi, [rax + CTX_VOCAB_SIZE]
+    call    argmax_f32
+    mov     [rsp + 24], rax
+.emit:
+    mov     rax, [rsp + 8]
+    add     [rel g_spec_accepted], rax
+
+    ; Emit accepted drafts y1..y_accepted (y0 was already written by the caller)
+    xor     r12d, r12d
+.emit_lp:
+    inc     r12
+    cmp     r12, [rsp + 8]
+    ja      .emitted
+    lea     rax, [rel spec_toks]
+    mov     r8d, [rax + r12*4]
+    ; cap / context
+    cmp     r15, rbx
+    jae     .stop_unfed_corr
+    lea     rax, [rel g_ctx]
+    mov     ecx, [rax + CTX_EOS_1]
+    cmp     r8d, ecx
+    je      .emit_and_stop
+    mov     ecx, [rax + CTX_EOS_2]
+    cmp     r8d, ecx
+    je      .emit_and_stop
+    mov     rax, [rbp + CTX_BUF_GEN]
+    mov     [rax + r15*4], r8d
+    inc     r15
+    mov     rdi, r8
+    push    r12
+    call    tok_write_stdout
+    pop     r12
+    jmp     .emit_lp
+.emit_and_stop:
+    mov     rax, [rbp + CTX_BUF_GEN]
+    mov     [rax + r15*4], r8d
+    inc     r15
+    mov     rdi, r8
+    call    tok_write_stdout
+    ; accepted drafts including this EOS are in target KV
+    mov     r13, [rsp + 16]
+    add     r13, [rsp + 8]
+    inc     r13
+    mov     r14, r8
+    xor     eax, eax                    ; stop
+    jmp     .restore_yes
+
+.stop_unfed_corr:
+    ; Should not happen if k was clamped; treat as stop
+    mov     r13, [rsp + 16]
+    add     r13, [rsp + 8]
+    inc     r13
+    mov     r14, [rsp + 24]
+    xor     eax, eax
+    jmp     .restore_yes
+
+.emitted:
+    ; Sync draft KV if every draft token was accepted (missing y_k)
+    mov     rax, [rsp + 8]
+    cmp     rax, [rsp + 0]
+    jne     .advance
+    lea     rdi, [rel g_ctx_draft]
+    call    model_set_ctx
+    lea     rax, [rel spec_toks]
+    mov     rcx, [rsp + 0]
+    mov     edi, [rax + rcx*4]          ; y_k
+    mov     rsi, [rsp + 16]
+    add     rsi, rcx                    ; orig_pos + k
+    xor     edx, edx
+    call    transformer_forward
+    lea     rdi, [rel g_ctx]
+    call    model_set_ctx
+.advance:
+    mov     r13, [rsp + 16]
+    add     r13, [rsp + 8]
+    inc     r13                         ; pos of the correction / bonus (not in KV)
+    mov     r14, [rsp + 24]
+    mov     eax, 1                      ; continue (caller emits r14)
+    jmp     .restore_yes
+
+.regular:
+    mov     rdi, r14
+    mov     rsi, r13
+    mov     edx, 1
+    call    transformer_forward
+    inc     r13
+    call    pick_next_token
+    mov     r14, rax
+    mov     eax, 1
+    ; fall through to restore
+.restore_yes:
+    ; Write updated r13/r14/r15 back over the saved copies so pops get them
+    mov     [rsp + 40 + 16], r13        ; saved r13 is the 4th push from the end?
+    ; Stack: sub 40, then earlier pushes were rbx,rbp,r12,r13,r14,r15 (last=r15 at lowest after sub? )
+    ; After `sub rsp, 40`:
+    ; [rsp+0..] locals
+    ; [rsp+40] saved r15
+    ; [rsp+48] saved r14
+    ; [rsp+56] saved r13
+    ; [rsp+64] saved r12
+    ; [rsp+72] saved rbp
+    ; [rsp+80] saved rbx
+    ; [rsp+88] ret
+    mov     [rsp + 56], r13
+    mov     [rsp + 48], r14
+    mov     [rsp + 40], r15
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ; Multiboot Kernel Cmdline Parser
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
-;   print_tokens=0|1, temp=F, topp=F, seed=N
+;   print_tokens=0|1, temp=F, topp=F, seed=N, spec=0|1, spec_k=N
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1432,10 +2048,40 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_spec_key
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_spec_key:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_spec]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_spec_k
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_spec], eax         ; 0=off, 1=on (disables auto)
+    jmp     .tok_lp
+
+.chk_spec_k:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_spec_k]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    cmp     rax, SPEC_K_MIN
+    jae     .cmd_k_hi
+    mov     eax, SPEC_K_MIN
+.cmd_k_hi:
+    cmp     rax, SPEC_K_MAX
+    jbe     .cmd_k_store
+    mov     eax, SPEC_K_MAX
+.cmd_k_store:
+    mov     [rel opt_spec_k], rax
     jmp     .tok_lp
 
 .done:
@@ -1451,6 +2097,7 @@ section .rodata
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
+d_100:          dq 100.0
 
 ban_line:       db "==============================================================================", 10, 0
 ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
@@ -1478,7 +2125,7 @@ ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /spec, /bench, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
                 db "/reload takes a new kernel over COM1 and keeps the model in RAM", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
@@ -1505,6 +2152,16 @@ msg_close_nl:   db ")", 10, 0
 msg_boot_ttft:  db "[asm-llm-os] boot   : ready ", 0
 msg_ttft_mid:   db " ms | boot->1st-tok ", 0
 msg_ms_nl:      db " ms", 10, 0
+msg_spec:       db "[asm-llm-os] spec   : accepted ", 0
+msg_spec_mid:   db " draft toks (", 0
+msg_spec_pct:   db "% accept, k=", 0
+msg_spec_on:    db "[spec] on, k=", 0
+msg_spec_off:   db "[spec] off, k=", 0
+msg_spec_nodraft: db "[spec] no draft model (pass a second module, or /spec on to self-draft)", 10, 0
+ban_draft:      db "  Draft : ", 0
+ban_draft_self: db "self (same weights, ", 0
+ban_draft_mod:  db "module (", 0
+ban_draft_tail: db " MiB, spec k=", 0
 
 def_cpu_brand:  db "x86-64 Processor", 0
 bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
@@ -1534,6 +2191,8 @@ key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
+key_spec:         db "spec", 0
+key_spec_k:       db "spec_k", 0
 
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
@@ -1565,6 +2224,15 @@ opt_single_turn:  resd 1
 opt_shutdown:     resd 1
 opt_print_toks:   resd 1
 opt_has_prompt:   resd 1
+opt_spec:         resd 1
+opt_spec_k:       resq 1
+g_draft_loaded:   resd 1
+g_mod2_start:     resq 1
+g_mod2_end:       resq 1
+g_mod2_size:      resq 1
+g_spec_proposed:  resq 1
+g_spec_accepted:  resq 1
+spec_toks:        resd SPEC_BATCH_MAX
 cur_show_ttft:    resd 1
 
 tm_boot_ready:    resq 1

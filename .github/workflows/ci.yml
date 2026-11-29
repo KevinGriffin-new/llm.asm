@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     # Fork CI: also run on pushes to work branches (drop before an upstream PR)
-    branches: [main, hot-reload, q4]
+    branches: [main, hot-reload, q4, spec-decode]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -133,6 +133,12 @@ jobs:
             $REPLY_CHECK --max-tokens 8 --min-decode-toks 1.0 \
             --log "build/ci-logs/gen-$SIZE-$QUANT.log"
 
+      - name: Speculative decoding (self-draft, identical to greedy)
+        if: matrix.size == '0.6b'
+        run: |
+          python3 scripts/test_spec.py --accel kvm --model "$MODEL" --ram "$RAM" \
+            --max-tokens 16 --spec-k 4 --log-dir "build/ci-logs"
+
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |
@@ -241,5 +247,62 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: bench-logs-${{ matrix.size }}
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
+  # 0.6B draft + 1.7B target speculative decode (only when 1.7B is requested)
+  spec-bench:
+    name: QEMU/KVM spec-decode bench (0.6B draft + 1.7B Q4_K target)
+    needs: [smoke, bench]
+    if: ${{ inputs.run_1_7b && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 python3-numpy
+      - name: Build the OS kernel
+        run: make os
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+      - name: Restore 1.7B Q4_K
+        id: cache-tgt
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-1.7b-q4_k.asmbin
+          key: asmbin-1.7b-q4_k-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+      - name: Restore 0.6B Q4_K
+        id: cache-draft
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-0.6b-q4_k.asmbin
+          key: asmbin-0.6b-q4_k-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+      - name: Fetch and convert whatever the cache did not have
+        if: steps.cache-tgt.outputs.cache-hit != 'true' || steps.cache-draft.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          [[ -f models/qwen3-1.7b-q4_k.asmbin ]] || scripts/ci_fetch_model.sh 1.7b q4_k
+          [[ -f models/qwen3-0.6b-q4_k.asmbin ]] || scripts/ci_fetch_model.sh 0.6b q4_k
+      - name: Speculative vs greedy (16 tokens) + speed
+        run: |
+          mkdir -p build/ci-logs
+          python3 scripts/test_spec.py --accel kvm --ram 4G --smp 4 \
+            --model models/qwen3-1.7b-q4_k.asmbin \
+            --draft models/qwen3-0.6b-q4_k.asmbin \
+            --max-tokens 64 --spec-k 4 --log-dir build/ci-logs
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spec-bench-logs
           path: build/ci-logs/
           if-no-files-found: ignore

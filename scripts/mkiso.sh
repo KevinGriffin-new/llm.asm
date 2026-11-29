@@ -9,10 +9,11 @@
 # ============================================================================
 set -euo pipefail
 
-KERNEL_ELF="${1:?usage: mkiso.sh <asm-llm-os.elf> <model.asmbin> <out.iso> [cmdline]}"
+KERNEL_ELF="${1:?usage: mkiso.sh <asm-llm-os.elf> <model.asmbin> <out.iso> [cmdline] [draft.asmbin]}"
 MODEL_BIN="${2:?missing model.asmbin}"
 OUT_ISO="${3:?missing output .iso path}"
 CMDLINE="${4:-}"
+DRAFT_BIN="${5:-}"
 
 if [[ ! -f "$KERNEL_ELF" ]]; then
     echo "error: kernel not found: $KERNEL_ELF" >&2
@@ -20,6 +21,10 @@ if [[ ! -f "$KERNEL_ELF" ]]; then
 fi
 if [[ ! -f "$MODEL_BIN" ]]; then
     echo "error: model not found: $MODEL_BIN" >&2
+    exit 1
+fi
+if [[ -n "$DRAFT_BIN" && ! -f "$DRAFT_BIN" ]]; then
+    echo "error: draft model not found: $DRAFT_BIN" >&2
     exit 1
 fi
 
@@ -44,6 +49,11 @@ set default=0
 menuentry "asm-llm OS v2.0 (Bare-Metal Qwen3 in Pure x86-64 Assembly)" {
     multiboot /boot/asm-llm-os.elf ${CMDLINE}
     module /boot/model.asmbin
+EOF
+if [[ -n "$DRAFT_BIN" ]]; then
+    echo "    module /boot/draft.asmbin" >> "$ISO_ROOT/boot/grub/grub.cfg"
+fi
+cat >> "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
     boot
 }
 EOF
@@ -53,6 +63,10 @@ if [[ -d /usr/lib/grub/i386-pc ]] && command -v grub-mkrescue >/dev/null 2>&1; t
     echo "[mkiso] Building BIOS+UEFI hybrid ISO via grub-mkrescue..."
     cp --reflink=auto "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin" 2>/dev/null \
         || cp "$MODEL_BIN" "$ISO_ROOT/boot/model.asmbin"
+    if [[ -n "$DRAFT_BIN" ]]; then
+        cp --reflink=auto "$DRAFT_BIN" "$ISO_ROOT/boot/draft.asmbin" 2>/dev/null \
+            || cp "$DRAFT_BIN" "$ISO_ROOT/boot/draft.asmbin"
+    fi
     grub-mkrescue -o "$OUT_ISO" "$ISO_ROOT"
     ls -lh "$OUT_ISO"
     exit 0
@@ -61,6 +75,9 @@ fi
 # Path B: UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso (zero mtools/root)
 echo "[mkiso] Building UEFI GRUB Multiboot 1 ISO via grub-mkstandalone + xorriso..."
 ln -s "$(realpath "$MODEL_BIN")" "$ISO_ROOT/boot/model.asmbin"
+if [[ -n "$DRAFT_BIN" ]]; then
+    ln -s "$(realpath "$DRAFT_BIN")" "$ISO_ROOT/boot/draft.asmbin"
+fi
 mkdir -p "$WORK_DIR/efi_tree/EFI/BOOT"
 
 cat > "$WORK_DIR/embed.cfg" <<'EOF'

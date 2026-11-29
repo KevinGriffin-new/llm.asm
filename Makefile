@@ -12,6 +12,7 @@ DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
+DRAFT   ?=
 
 # Stamp file tracks FAST_Q8 compile-time toggle so toggling rebuilds cleanly
 FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
@@ -178,7 +179,7 @@ os-check: $(OS_ELF)
 	wc -l $(P2_DIR)/*.asm $(P2_DIR)/*.inc $(P2_DIR)/linker.ld
 
 os-iso: $(OS_ELF)
-	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)' $(DRAFT)
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \

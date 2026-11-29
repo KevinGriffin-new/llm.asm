@@ -42,9 +42,20 @@ def build_cmd(a):
     if a.iso:
         cmd += ["-cdrom", a.iso, "-boot", "d"]
     else:
-        cmd += ["-kernel", a.kernel, "-initrd", a.model]
+        initrd = a.model
+        draft = getattr(a, "draft", None)
+        if draft:
+            initrd = f"{a.model},{draft}"
+        cmd += ["-kernel", a.kernel, "-initrd", initrd]
         if a.mode == "gen":
-            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1']
+            extra = ""
+            if getattr(a, "spec", None) is not None:
+                extra += f" spec={1 if a.spec else 0}"
+            if getattr(a, "spec_k", None):
+                extra += f" spec_k={a.spec_k}"
+            if getattr(a, "print_tokens", False):
+                extra += " print_tokens=1"
+            cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{extra}']
     cmd += [
         "-display", "none", "-no-reboot",
         "-chardev", "stdio,id=s0,mux=on,signal=off",
@@ -115,11 +126,22 @@ def main():
                     help="reply must contain >= 2 words and no control / U+FFFD chars (for lossy quants)")
     ap.add_argument("--min-decode-toks", type=float, default=0.0, help="fail if decode tok/s is lower")
     ap.add_argument("--log", help="write raw serial output here")
+    ap.add_argument("--draft", help="second Multiboot module (draft model). If omitted with --spec, the kernel self-drafts")
+    ap.add_argument("--spec", action="store_true", help="enable speculative decoding (spec=1)")
+    ap.add_argument("--spec-off", action="store_true", help="force spec=0")
+    ap.add_argument("--spec-k", type=int, default=0, help="draft tokens per cycle (spec_k=N)")
+    ap.add_argument("--print-tokens", action="store_true", help="ask the kernel for GEN_TOKENS")
     a = ap.parse_args()
+    if a.spec and a.spec_off:
+        ap.error("use only one of --spec / --spec-off")
+    a.spec = 1 if a.spec else (0 if a.spec_off else None)
 
     if a.iso and a.mode == "gen":
         ap.error("--iso supports banner mode only (the ISO's cmdline is fixed at build time)")
-    for path in ([a.iso] if a.iso else [a.kernel, a.model]):
+    paths = [a.iso] if a.iso else [a.kernel, a.model]
+    if not a.iso and getattr(a, "draft", None):
+        paths.append(a.draft)
+    for path in paths:
         if not os.path.isfile(path):
             print(f"error: missing file: {path}", file=sys.stderr)
             return 2

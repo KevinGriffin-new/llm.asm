@@ -26,6 +26,7 @@ extern timer_ns
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
+extern g_batch_n
 extern gqa_attn_range
 %endif
 
@@ -659,7 +660,9 @@ tp_shutdown:
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
-    ; Quantize input vector x[0..K-1] to Q8_0 ONCE before waking AP cores
+    ; Quantize input vector x[0..K-1] to Q8_0 ONCE, unless a batch is armed
+    cmp     dword [rel g_batch_n], 1
+    jg      .skip_quant
     push    rdi
     push    rsi
     push    rdx
@@ -673,6 +676,7 @@ tp_matmul_q8_0:
     pop     rdx
     pop     rsi
     pop     rdi
+.skip_quant:
 %endif
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1
