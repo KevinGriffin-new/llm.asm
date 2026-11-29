@@ -5,6 +5,8 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   banner : boot, wait for the first `asm-llm> ` prompt, check the banner.
   gen    : boot with a batch prompt (prompt=... shutdown=1), check the banner,
            the generated text and the prefill/decode stats lines.
+  repl   : boot to the prompt, exercise the new sampling / QoL commands over
+           serial (no long generation), then /halt.
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
 available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
@@ -96,9 +98,123 @@ def run_qemu(cmd, goal, timeout):
     return buf, seen, p.returncode, time.time() - t0
 
 
+def write_line(proc, line):
+    data = (line + "\r").encode()
+    proc.stdin.write(data)
+    proc.stdin.flush()
+
+
+def wait_for(proc, buf, pattern, timeout, start=0):
+    """Read until pattern matches buf[start:] or timeout. Returns (buf, seen)."""
+    end = time.time() + timeout
+    if pattern.search(buf[start:]):
+        return buf, True
+    while time.time() < end:
+        r, _, _ = select.select([proc.stdout], [], [], 0.5)
+        if r:
+            d = os.read(proc.stdout.fileno(), 65536)
+            if not d:
+                break
+            sys.stdout.buffer.write(d)
+            sys.stdout.buffer.flush()
+            buf += d
+            if pattern.search(buf[start:]):
+                return buf, True
+        elif proc.poll() is not None:
+            break
+    return buf, False
+
+
+def run_repl(cmd, timeout):
+    """Boot to the prompt, run QoL command checks, /halt. Return (buf, failures, elapsed)."""
+    t0 = time.time()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, bufsize=0)
+    buf = b""
+    failures = []
+    prompt = re.compile(rb"asm-llm> ")
+
+    def fail(msg):
+        print(f"[test] FAIL: {msg}")
+        failures.append(msg)
+
+    def ok(msg):
+        print(f"[test] PASS: {msg}")
+
+    buf, seen = wait_for(p, buf, prompt, timeout)
+    if not seen:
+        fail("reached prompt")
+        if p.poll() is None:
+            p.kill()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return buf, failures, time.time() - t0
+    ok("reached prompt")
+
+    # Each step: send a line, wait for the next prompt (or shutdown)
+    steps = [
+        ("/help", [b"/temp", b"/greedy", b"/top_p", b"/top_k", b"/seed",
+                   b"/system", b"/stats", b"/ctx", b"/max", b"/clear", b"/reload"],
+         "help lists the new commands"),
+        ("/temp", [b"[samp] temp=", b"(greedy)"], "/temp with no args shows greedy default"),
+        ("/temp 0.80", [b"[samp] temp=0.80"], "/temp 0.80 is acknowledged"),
+        ("/greedy", [b"greedy"], "/greedy turns temperature off"),
+        ("/top_p 0.90", [b"top_p=0.90"], "/top_p 0.90 is acknowledged"),
+        ("/top_k 40", [b"top_k=40"], "/top_k 40 is acknowledged"),
+        ("/seed 7", [b"seed=7"], "/seed 7 is acknowledged"),
+        ("/max 32", [b"max=32"], "/max 32 is acknowledged"),
+        ("/system You are concise.", [b"[system] set"], "/system sets a prompt"),
+        ("/system", [b"[system] You are concise."], "/system with no args prints it"),
+        ("/ctx", [b"[ctx] ", b"kv=q8"], "/ctx shows usage and Q8 KV"),
+        ("/stats", [b"[stats]", b"[ctx]"], "/stats prints a status block"),
+        ("/clear", [b"type /clear again"], "/clear asks for confirmation"),
+        ("/stats", [b"clear cancelled"], "a non-/clear command cancels the pending clear"),
+        ("/clear", [b"type /clear again"], "/clear asks again"),
+        ("/clear", [b"history cleared"], "second /clear resets the conversation"),
+        ("/nope", [b"unknown command"], "unknown /command is rejected"),
+    ]
+    # After the first prompt we already have buf ending at prompt. For each
+    # command we look at NEW output until the next prompt.
+    for line, needles, desc in steps:
+        start = len(buf)
+        write_line(p, line)
+        buf, seen = wait_for(p, buf, prompt, min(60, timeout), start=start)
+        chunk = buf[start:]
+        if not seen:
+            fail(f"{desc} (no prompt after {line!r})")
+            break
+        missing = [n for n in needles if n not in chunk]
+        if missing:
+            fail(f"{desc} (missing {missing!r} in {chunk!r})")
+        else:
+            ok(desc)
+
+    write_line(p, "/halt")
+    # drain until exit or a few seconds
+    drain_end = time.time() + 15
+    while time.time() < drain_end and p.poll() is None:
+        r, _, _ = select.select([p.stdout], [], [], 0.3)
+        if r:
+            d = os.read(p.stdout.fileno(), 65536)
+            if not d:
+                break
+            sys.stdout.buffer.write(d)
+            buf += d
+    if p.poll() is None:
+        p.kill()
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    return buf, failures, time.time() - t0
+
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["banner", "gen"])
+    ap.add_argument("mode", choices=["banner", "gen", "repl"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
@@ -130,6 +246,33 @@ def main():
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
+    if a.mode == "repl":
+        buf, failures, elapsed = run_repl(cmd, timeout)
+        rc = 0
+        if a.log:
+            with open(a.log, "wb") as f:
+                f.write(buf)
+        def check(cond, msg):
+            print(f"[test] {'PASS' if cond else 'FAIL'}: {msg}")
+            if not cond:
+                failures.append(msg)
+        m = BANNER_RE.search(buf)
+        check(m is not None, "banner has `Model : Qwen3-<N>B <Q8_0|Q4_0|Q4_K>[-mix|-all] (<MiB> MiB @ <addr>, <L>L, ctx=<N>)`")
+        if m:
+            name, quant, mib, _, layers, ctx = m.groups()
+            print(f"[test] banner: model={name.decode()} quant={quant.decode()} size={mib.decode()} MiB layers={layers.decode()} ctx={ctx.decode()}")
+            if a.expect_quant:
+                check(quant.decode() == a.expect_quant,
+                      f"banner weight type is {a.expect_quant} (got {quant.decode()})")
+            if a.expect_model:
+                check(name.decode() == a.expect_model,
+                      f"banner model is {a.expect_model} (got {name.decode()})")
+            check(ctx.decode() == "4096", f"default ctx is 4096 (got {ctx.decode()})")
+        check(b"Q8 KV" in buf or b"FP32 KV" in buf, "banner has a Cache line")
+        print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
+        print("[test] RESULT:", "FAIL" if failures else "OK")
+        return 1 if failures else 0
+
     goal = re.compile(rb"asm-llm> " if a.mode == "banner" else rb"\[asm-llm-os\] boot\s*:")
     buf, seen, rc, elapsed = run_qemu(cmd, goal, timeout)
     if a.log:
