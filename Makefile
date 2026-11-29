@@ -94,6 +94,7 @@ OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
+OS_STICK   := $(BUILD)/asm-llm-os-stick.img
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DKV8=$(KV8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 # Optional build tag shown as "Build : <id>" under the boot banner, e.g.
 #   make os BUILD_ID=$$(git rev-parse --short HEAD)
@@ -131,7 +132,7 @@ TRAIN_OBJS := \
 
 FORCE:
 
-.PHONY: FORCE all inference test-math test-q4 test-kv8 test-tile check os os-check os-iso os-run train train-check check-all clean
+.PHONY: FORCE all inference test-math test-q4 test-kv8 test-tile check os os-check os-iso os-stick os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -244,6 +245,16 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)' $(DRAFT)
+
+# Partitioned stick image (FAT32 + BIOS/UEFI GRUB). STICK_MODELS is a
+# space-separated list of .asmbin paths; the first one is the default.
+STICK_MODELS  ?= $(MODEL)
+STICK_TIMEOUT ?= 8
+STICK_SPARE   ?= 512M
+os-stick: $(OS_ELF)
+	bash scripts/make_stick_image.sh -o "$(OS_STICK)" --kernel "$(OS_ELF)" \
+		$(foreach m,$(STICK_MODELS),--model "$(m)") \
+		--timeout $(STICK_TIMEOUT) --spare $(STICK_SPARE) --cmdline '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \

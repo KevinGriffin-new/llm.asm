@@ -6,6 +6,7 @@
 *.safetensors
 *.ckpt
 *.iso
+*.img
 *.r1m
 *.sqlite*
 build/
