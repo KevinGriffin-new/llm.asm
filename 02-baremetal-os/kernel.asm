@@ -53,6 +53,10 @@ extern transformer_forward_batch
 extern g_ctx_draft
 extern g_fwd_batch_logits
 extern g_fwd_batch_stride
+extern g_pf_tile_toks
+extern g_pf_tile_draft
+extern g_pf_fwd_toks
+extern g_in_prefill
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -137,6 +141,8 @@ kernel_main:
     mov     dword [rel opt_spec], 2     ; 2 = auto (on if a draft model loads)
     mov     qword [rel opt_spec_k], SPEC_K_DEFAULT
     mov     dword [rel g_draft_loaded], 0
+    mov     dword [rel g_draft_stale], 0
+    mov     qword [rel g_draft_pos], 0
     mov     qword [rel g_spec_proposed], 0
     mov     qword [rel g_spec_accepted], 0
 
@@ -455,6 +461,8 @@ kernel_main:
 .do_clear:
     mov     dword [rel clear_pending], 0
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
+    mov     dword [rel g_draft_stale], 0
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     mov     edi, 1
@@ -494,12 +502,14 @@ kernel_main:
     mov     qword [rel opt_max_tok], 64
     mov     dword [rel opt_single_turn], 1
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
     lea     rdi, [rel bench_prompt]
     xor     esi, esi
     call    run_inference
     mov     [rel opt_max_tok], r13
     mov     [rel opt_single_turn], r14d
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
     jmp     .repl_loop
 
 .chk_clock:
@@ -607,6 +617,7 @@ kernel_main:
     je      .spec_no_draft
 .spec_on_ok:
     mov     dword [rel opt_spec], 1
+    call    sync_draft_kv_if_stale
     jmp     .spec_status
 .spec_no_draft:
     mov     dil, VGA_ATTR_YELLOW
@@ -667,6 +678,13 @@ kernel_main:
     mov     edi, 1
     mov     rsi, [rel opt_spec_k]
     call    write_u64
+    mov     edi, 1
+    cmp     dword [rel g_draft_stale], 0
+    je      .spec_nl
+    mov     edi, 1
+    lea     rsi, [rel msg_spec_stale]
+    call    write_cstr
+.spec_nl:
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
@@ -966,6 +984,7 @@ run_inference:
     cmp     dword [rel opt_single_turn], 0
     je      .chk_ctx_room
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
     jmp     .ctx_room_ok
 .chk_ctx_room:
     mov     rax, [rel g_chat_pos]
@@ -975,6 +994,7 @@ run_inference:
     cmp     rcx, [rbp + CTX_MAX_SEQ]
     jb      .ctx_room_ok
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
     mov     edi, 1
@@ -1003,6 +1023,10 @@ run_inference:
     mov     [rel tm_prefill_start], rax
     xor     edi, edi
     call    cpu_pm_mark                 ; slot 0 = prefill start
+    mov     qword [rel g_pf_tile_toks], 0
+    mov     qword [rel g_pf_tile_draft], 0
+    mov     qword [rel g_pf_fwd_toks], 0
+    mov     dword [rel g_in_prefill], 1
 
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     xor     ebx, ebx                    ; i = 0
@@ -1032,6 +1056,7 @@ run_inference:
 .prefill_done:
     mov     rdi, r12                    ; n_prompt
     call    prefill_draft_prompt
+    mov     dword [rel g_in_prefill], 0
 
     call    timer_ns
     mov     [rel tm_prefill_end], rax
@@ -1138,10 +1163,19 @@ run_inference:
     inc     r13
 .save_chat_pos:
     mov     [rel g_chat_pos], r13
+    cmp     dword [rel opt_spec], 1
+    jne     .save_pos_done
+    cmp     dword [rel g_draft_loaded], 0
+    je      .save_pos_done
+    cmp     dword [rel g_draft_stale], 0
+    jne     .save_pos_done
+    mov     [rel g_draft_pos], r13
+.save_pos_done:
     jmp     .after_kv_close
 
 .reset_chat_after:
     mov     qword [rel g_chat_pos], 0
+    mov     qword [rel g_draft_pos], 0
 .after_kv_close:
 
     ; Optional GEN_TOKENS output for automated exact verification
@@ -1194,7 +1228,11 @@ run_inference:
     mov     edi, 1
     call    write_f64_2dp
     mov     edi, 1
-    lea     rsi, [rel msg_tps_end]
+    lea     rsi, [rel msg_tps_close]
+    call    write_cstr
+    call    print_tile_counts
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
     call    write_cstr
 
     ; Decode line
@@ -1686,7 +1724,11 @@ print_stats_cmd:
     mov     edi, 1
     call    write_f64_2dp
     mov     edi, 1
-    lea     rsi, [rel msg_tps_plain]
+    lea     rsi, [rel msg_tps_unit]
+    call    write_cstr
+    call    print_tile_counts
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
     call    write_cstr
     pop     rbx
     ret
@@ -2096,6 +2138,113 @@ read_cpu_brand:
 ; Draft-model load, prefill, and speculative verify
 ; ============================================================================
 
+; void print_tile_counts(void)
+; Appends " tile=<target>+<draft> fwd=<n>" (no trailing newline).
+print_tile_counts:
+    mov     edi, 1
+    lea     rsi, [rel msg_tile_eq]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_pf_tile_toks]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_plus]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_pf_tile_draft]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_fwd_eq]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_pf_fwd_toks]
+    call    write_u64
+    ret
+
+; void copy_bytes(dst rdi, src rsi, n rcx)
+copy_bytes:
+    cld
+    rep     movsb
+    ret
+
+; int sync_draft_kv_if_stale(void)
+; If the draft KV is behind g_chat_pos, copy K/V (and Q8 scales) from the
+; target when both contexts share the same weights and shape (self-draft).
+; Otherwise mark g_draft_stale so speculation stays off until /new.
+; Returns 0 if draft pos now matches, -1 if stale.
+sync_draft_kv_if_stale:
+    push    rbx
+    push    r12
+    push    r13
+    xor     eax, eax
+    cmp     dword [rel g_draft_loaded], 0
+    je      .ok
+    mov     rdx, [rel g_chat_pos]
+    cmp     rdx, [rel g_draft_pos]
+    je      .ok
+    lea     rbx, [rel g_ctx]
+    lea     r12, [rel g_ctx_draft]
+    mov     rax, [rbx + CTX_MMAP_BASE]
+    cmp     rax, [r12 + CTX_MMAP_BASE]
+    jne     .stale
+    mov     rax, [rbx + CTX_N_LAYERS]
+    cmp     rax, [r12 + CTX_N_LAYERS]
+    jne     .stale
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    cmp     rax, [r12 + CTX_MAX_SEQ]
+    jne     .stale
+    mov     rax, [rbx + CTX_KV_DIM]
+    cmp     rax, [r12 + CTX_KV_DIM]
+    jne     .stale
+    mov     rax, [rbx + CTX_N_KV_HEADS]
+    cmp     rax, [r12 + CTX_N_KV_HEADS]
+    jne     .stale
+    ; K and V: n_layers * max_seq * kv_dim bytes (KV8 int8). FP32 is *4.
+    mov     r13, [rbx + CTX_N_LAYERS]
+    imul    r13, [rbx + CTX_MAX_SEQ]
+    imul    r13, [rbx + CTX_KV_DIM]
+%if KV8 && FAST_Q8
+    ; int8 KV: size already in bytes
+%else
+    shl     r13, 2
+%endif
+    mov     rdi, [r12 + CTX_BUF_K_CACHE]
+    mov     rsi, [rbx + CTX_BUF_K_CACHE]
+    mov     rcx, r13
+    call    copy_bytes
+    mov     rdi, [r12 + CTX_BUF_V_CACHE]
+    mov     rsi, [rbx + CTX_BUF_V_CACHE]
+    mov     rcx, r13
+    call    copy_bytes
+%if KV8 && FAST_Q8
+    mov     r13, [rbx + CTX_N_LAYERS]
+    imul    r13, [rbx + CTX_N_KV_HEADS]
+    imul    r13, [rbx + CTX_MAX_SEQ]
+    shl     r13, 2
+    mov     rdi, [r12 + CTX_BUF_K_SCALES]
+    mov     rsi, [rbx + CTX_BUF_K_SCALES]
+    mov     rcx, r13
+    call    copy_bytes
+    mov     rdi, [r12 + CTX_BUF_V_SCALES]
+    mov     rsi, [rbx + CTX_BUF_V_SCALES]
+    mov     rcx, r13
+    call    copy_bytes
+%endif
+    mov     rax, [rel g_chat_pos]
+    mov     [rel g_draft_pos], rax
+    mov     dword [rel g_draft_stale], 0
+    xor     eax, eax
+    jmp     .ok
+.stale:
+    mov     dword [rel g_draft_stale], 1
+    mov     eax, -1
+.ok:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+
 ; int64 load_draft_model(const void *base in rdi, uint64 size in rsi)
 ; Initializes g_ctx_draft from an already-resident .asmbin (second module or
 ; a second arena sharing the target's weights). Restores g_ctx on every path.
@@ -2137,19 +2286,32 @@ load_draft_model:
 
 ; void prefill_draft_prompt(void)
 ; Replays the prompt tokens already prefilled on the target onto the draft
-; KV cache. Called from run_inference while r12 = n_prompt and g_chat_pos
-; is still the start of this turn (it is only written back after decode).
-; rdi = n_prompt, g_chat_pos = start of this turn
+; KV cache, using the same tiled path as the target. Skipped when /spec is
+; off (g_draft_loaded stays set so /spec on can resume) or the draft KV is
+; stale mid-conversation. rdi = n_prompt, g_chat_pos = start of this turn.
 prefill_draft_prompt:
     cmp     dword [rel g_draft_loaded], 0
     je      .ret
+    cmp     dword [rel opt_spec], 1
+    jne     .ret
+    cmp     dword [rel g_draft_stale], 0
+    jne     .ret
     push    rbx
     push    r12
     push    r13
     push    r14
+    push    r15
     mov     r12, rdi
     test    r12, r12
     jz      .out
+    ; If earlier turns were filled only on the target, try a self-draft KV copy
+    mov     rax, [rel g_draft_pos]
+    cmp     rax, [rel g_chat_pos]
+    je      .pos_ok
+    call    sync_draft_kv_if_stale
+    cmp     dword [rel g_draft_stale], 0
+    jne     .out
+.pos_ok:
     lea     rax, [rel g_ctx]
     mov     r14, [rax + CTX_BUF_PROMPT]
     mov     r13, [rel g_chat_pos]
@@ -2159,17 +2321,26 @@ prefill_draft_prompt:
 .lp:
     cmp     rbx, r12
     jae     .done
-    mov     edi, [r14 + rbx*4]
+    lea     rdi, [r14 + rbx*4]
     mov     rsi, r13
-    xor     edx, edx
-    call    transformer_forward
-    inc     rbx
-    inc     r13
+    mov     rdx, r12
+    sub     rdx, rbx
+    cmp     rdx, PREFILL_TILE
+    jbe     .pf_n
+    mov     edx, PREFILL_TILE
+.pf_n:
+    mov     r15, rdx
+    xor     ecx, ecx                    ; draft prefill does not need logits
+    call    transformer_prefill_n
+    add     rbx, r15
+    add     r13, r15
     jmp     .lp
 .done:
+    mov     [rel g_draft_pos], r13
     lea     rdi, [rel g_ctx]
     call    model_set_ctx
 .out:
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -2224,6 +2395,8 @@ spec_try_step:
     jne     .regular
     cmp     dword [rel g_draft_loaded], 0
     je      .regular
+    cmp     dword [rel g_draft_stale], 0
+    jne     .regular
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
     vucomiss xmm0, xmm1
@@ -2800,7 +2973,12 @@ msg_decode:     db "[asm-llm-os] decode : ", 0
 msg_in:         db " tok in ", 0
 msg_ms_open:    db " ms (", 0
 msg_tps_end:    db " tok/s)", 10, 0
+msg_tps_close:  db " tok/s)", 0
 msg_tps_plain:  db " tok/s", 10, 0
+msg_tps_unit:   db " tok/s", 0
+msg_tile_eq:    db " tile=", 0
+msg_plus:       db "+", 0
+msg_fwd_eq:     db " fwd=", 0
 msg_tps_cores:  db " tok/s, cores=", 0
 msg_ctx_lbl:    db ") ctx=", 0
 msg_close_nl:   db ")", 10, 0
@@ -2820,6 +2998,7 @@ msg_spec_pct:   db "% accept, k=", 0
 msg_spec_on:    db "[spec] on, k=", 0
 msg_spec_off:   db "[spec] off, k=", 0
 msg_spec_nodraft: db "[spec] no draft model (pass a second module, or /spec on to self-draft)", 10, 0
+msg_spec_stale: db " (draft KV stale, /new to enable)", 0
 ban_draft:      db "  Draft : ", 0
 ban_draft_self: db "self (same weights, ", 0
 ban_draft_mod:  db "module (", 0
@@ -2937,6 +3116,9 @@ opt_has_prompt:   resd 1
 opt_spec:         resd 1
 opt_spec_k:       resq 1
 g_draft_loaded:   resd 1
+g_draft_stale:    resd 1
+alignb 8
+g_draft_pos:      resq 1
 g_mod2_start:     resq 1
 g_mod2_end:       resq 1
 g_mod2_size:      resq 1

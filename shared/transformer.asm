@@ -75,6 +75,10 @@ global transformer_prefill_n
 global transformer_forward_batch
 global g_fwd_batch_logits
 global g_fwd_batch_stride
+global g_pf_tile_toks
+global g_pf_tile_draft
+global g_pf_fwd_toks
+global g_in_prefill
 %if FAST_Q8
 global gqa_attn_range
 %endif
@@ -582,6 +586,10 @@ model_free:
 ; rdi = token_id, rsi = pos, rdx = compute_logits (0 during non-final prefill)
 ; ----------------------------------------------------------------------------
 transformer_forward:
+    cmp     dword [rel g_in_prefill], 0
+    je      .pf_fwd_skip
+    inc     qword [rel g_pf_fwd_toks]
+.pf_fwd_skip:
     push    rbx
     push    rbp
     push    r12
@@ -2053,6 +2061,15 @@ transformer_prefill_n:
     jmp     transformer_forward
 
 .batch:
+    ; Count tokens that actually take the weight-reuse tile kernels (n >= 2).
+    lea     rax, [rel g_ctx_draft]
+    cmp     rax, [rel g_active_ctx]
+    je      .tile_draft
+    add     [rel g_pf_tile_toks], rdx
+    jmp     .tile_counted
+.tile_draft:
+    add     [rel g_pf_tile_draft], rdx
+.tile_counted:
     push    rbx
     push    rbp
     push    r12
@@ -2693,3 +2710,7 @@ g_ctx_draft: resb CTX_SIZE
 g_active_ctx: resq 1
 g_fwd_batch_logits: resq 1
 g_fwd_batch_stride: resq 1
+g_pf_tile_toks: resq 1
+g_pf_tile_draft: resq 1
+g_pf_fwd_toks: resq 1
+g_in_prefill: resd 1
