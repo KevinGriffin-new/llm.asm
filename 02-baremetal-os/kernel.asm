@@ -668,7 +668,7 @@ kernel_main:
     mov     rsi, [rel opt_spec_k]
     call    write_u64
     mov     edi, 1
-    lea     rsi, [rel msg_close_nl]
+    lea     rsi, [rel msg_nl]
     call    write_cstr
     jmp     .repl_loop
 
