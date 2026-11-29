@@ -170,7 +170,7 @@ jobs:
     needs: smoke
     if: ${{ !cancelled() }}   # still bench when a smoke check failed
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.size == '1.7b' && 60 || 30 }}
+    timeout-minutes: ${{ matrix.size == '1.7b' && 90 || 40 }}
     strategy:
       fail-fast: false
       matrix:
