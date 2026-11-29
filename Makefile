@@ -7,6 +7,7 @@ BUILD   := build
 
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
+KV8     ?= 1
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
@@ -15,16 +16,18 @@ CMDLINE ?=
 
 # Stamp file tracks FAST_Q8 compile-time toggle so toggling rebuilds cleanly
 FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
+KV8_STAMP     := $(BUILD)/.kv8_$(KV8)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DKV8=$(KV8) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
 TEST_Q4 := $(BUILD)/test_q4
+TEST_KV8 := $(BUILD)/test_kv8
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -48,13 +51,19 @@ TEST_Q4_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_q4.o
 
+TEST_KV8_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_kv8.o
+
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
 OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DKV8=$(KV8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 # Optional build tag shown as "Build : <id>" under the boot banner, e.g.
 #   make os BUILD_ID=$$(git rev-parse --short HEAD)
 BUILD_ID   ?=
@@ -90,7 +99,7 @@ TRAIN_OBJS := \
 
 FORCE:
 
-.PHONY: FORCE all inference test-math test-q4 check os os-check os-iso os-run train train-check check-all clean
+.PHONY: FORCE all inference test-math test-q4 test-kv8 check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -105,7 +114,10 @@ $(BUILD):
 $(FAST_Q8_STAMP): | $(BUILD)
 	rm -f $(BUILD)/.fast_q8_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(KV8_STAMP): | $(BUILD)
+	rm -f $(BUILD)/.kv8_* && touch $@
+
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
@@ -129,6 +141,15 @@ $(TEST_Q4): $(TEST_Q4_OBJS)
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)
 
+$(BUILD)/test_kv8.o: $(P1_DIR)/test_kv8.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_KV8): $(TEST_KV8_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_KV8_OBJS) -o $@
+
+test-kv8: $(TEST_KV8)
+	python3 scripts/test_kv8.py --bin $(TEST_KV8)
+
 check: $(TARGET)
 	ls -la $(TARGET)
 	file $(TARGET)
@@ -146,19 +167,19 @@ $(OS_ID_STAMP): FORCE | $(OS_BUILD)
 $(OS_BUILD)/hotreload.o: $(P2_DIR)/hotreload.asm $(P2_DIR)/os_constants.inc $(OS_ID_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $(if $(BUILD_ID),-DBUILD_ID='"$(BUILD_ID)"') $< -o $@
 
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) $(KV8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld

@@ -46,6 +46,9 @@
 ;                        uint64 K, uint64 r0, uint64 r1)
 ;   dot_f32_avx2      : (const float *a, const float *b, uint64 n) -> xmm0
 ;   saxpy_f32_avx2    : (float *dst, const float *src, uint64 n, float alpha)
+;   quantize_vec_q8   : (const float *x, int8 *q, float *scale, uint64 n)
+;   dot_f32_i8_avx2   : (const float *a, const int8 *b, uint64 n) -> xmm0
+;   saxpy_i8_f32_avx2 : (float *dst, const int8 *src, uint64 n, float alpha)
 ; ============================================================================
 
 bits 64
@@ -78,6 +81,9 @@ global dequant_row_q8_0
 global matmul_q8_0_range
 global dot_f32_avx2
 global saxpy_f32_avx2
+global quantize_vec_q8
+global dot_f32_i8_avx2
+global saxpy_i8_f32_avx2
 
 ; ----------------------------------------------------------------------------
 ; void matmul_set_fp16(uint64 is_fp16)
@@ -1173,6 +1179,181 @@ saxpy_f32_avx2:
     jmp     .lp
 .done:
     ret
+
+
+; ----------------------------------------------------------------------------
+; void quantize_vec_q8(const float *x, int8 *q, float *scale, uint64 n)
+; rdi = x, rsi = q, rdx = &scale, rcx = n (multiple of 32, typically head_dim=128)
+; One fp32 scale for the whole vector: scale = max_abs / 127, q[i] = round(x[i]/scale)
+; clamped to [-127, 127]. A zero vector stores scale=0 and all-zero codes.
+; ----------------------------------------------------------------------------
+quantize_vec_q8:
+    push    rbx
+    mov     r8, rdx                     ; &scale
+    mov     r9, rcx                     ; n
+    vpbroadcastd ymm15, [rel kv8_abs_mask]
+
+    ; ymm0 = element-wise max_abs
+    vxorps  ymm0, ymm0, ymm0
+    xor     eax, eax
+    lea     rdx, [r9 * 4]
+.amax_lp:
+    cmp     rax, rdx
+    jae     .amax_red
+    vmovups ymm1, [rdi + rax]
+    vandps  ymm1, ymm1, ymm15
+    vmaxps  ymm0, ymm0, ymm1
+    add     rax, 32
+    jmp     .amax_lp
+
+.amax_red:
+    vextractf128 xmm1, ymm0, 1
+    vmaxps  xmm0, xmm0, xmm1
+    vshufps xmm1, xmm0, xmm0, 0x0E
+    vmaxps  xmm0, xmm0, xmm1
+    vshufps xmm1, xmm0, xmm0, 0x01
+    vmaxss  xmm0, xmm0, xmm1            ; xmm0 = max_abs
+
+    vmulss  xmm2, xmm0, [rel kv8_inv_127] ; scale
+    vmovss  [r8], xmm2
+
+    vxorps  xmm3, xmm3, xmm3
+    vucomiss xmm0, xmm3
+    jbe     .zero_all
+    vmovss  xmm3, [rel kv8_f127]
+    vdivss  xmm3, xmm3, xmm0            ; inv_scale
+    vbroadcastss ymm3, xmm3
+    vmovdqa ymm14, [rel kv8_pack_perm]
+    vpbroadcastb ymm13, [rel kv8_min_i8]
+
+    xor     eax, eax                    ; float byte offset
+    xor     ebx, ebx                    ; int8 offset
+    shl     r9, 2                       ; n * 4
+.q_lp:
+    cmp     rax, r9
+    jae     .done
+    vmovups ymm0, [rdi + rax]
+    vmovups ymm1, [rdi + rax + 32]
+    vmovups ymm2, [rdi + rax + 64]
+    vmovups ymm4, [rdi + rax + 96]
+    vmulps  ymm0, ymm0, ymm3
+    vmulps  ymm1, ymm1, ymm3
+    vmulps  ymm2, ymm2, ymm3
+    vmulps  ymm4, ymm4, ymm3
+    vcvtps2dq ymm0, ymm0
+    vcvtps2dq ymm1, ymm1
+    vcvtps2dq ymm2, ymm2
+    vcvtps2dq ymm4, ymm4
+    vpackssdw ymm0, ymm0, ymm1
+    vpackssdw ymm2, ymm2, ymm4
+    vpacksswb ymm0, ymm0, ymm2
+    vpermd  ymm0, ymm14, ymm0
+    vpmaxsb ymm0, ymm0, ymm13
+    vmovdqu [rsi + rbx], ymm0
+    add     rax, 128
+    add     rbx, 32
+    jmp     .q_lp
+
+.zero_all:
+    vxorps  ymm0, ymm0, ymm0
+    xor     eax, eax
+.z_lp:
+    cmp     rax, r9
+    jae     .done
+    vmovdqu [rsi + rax], ymm0
+    add     rax, 32
+    jmp     .z_lp
+
+.done:
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; float dot_f32_i8_avx2(const float *a, const int8 *b, uint64 n) -> xmm0
+; rdi = a (f32), rsi = b (i8), rdx = n (multiple of 32)
+; Returns sum_i a[i] * (float)b[i].  Caller multiplies by the Q8 scale.
+; ----------------------------------------------------------------------------
+dot_f32_i8_avx2:
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    xor     eax, eax
+    xor     ecx, ecx                    ; i8 offset
+.lp:
+    cmp     rax, rdx
+    jae     .red
+    vpmovsxbd ymm4, qword [rsi + rcx]
+    vpmovsxbd ymm5, qword [rsi + rcx + 8]
+    vpmovsxbd ymm6, qword [rsi + rcx + 16]
+    vpmovsxbd ymm7, qword [rsi + rcx + 24]
+    vcvtdq2ps ymm4, ymm4
+    vcvtdq2ps ymm5, ymm5
+    vcvtdq2ps ymm6, ymm6
+    vcvtdq2ps ymm7, ymm7
+    vfmadd231ps ymm0, ymm4, [rdi + rax*4]
+    vfmadd231ps ymm1, ymm5, [rdi + rax*4 + 32]
+    vfmadd231ps ymm2, ymm6, [rdi + rax*4 + 64]
+    vfmadd231ps ymm3, ymm7, [rdi + rax*4 + 96]
+    add     rax, 32
+    add     rcx, 32
+    jmp     .lp
+.red:
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+    ret
+
+; ----------------------------------------------------------------------------
+; void saxpy_i8_f32_avx2(float *dst, const int8 *src, uint64 n, float alpha)
+; rdi = dst, rsi = src (i8), rdx = n (multiple of 32), xmm0 = alpha
+; dst[i] += alpha * (float)src[i]
+; ----------------------------------------------------------------------------
+saxpy_i8_f32_avx2:
+    vbroadcastss ymm0, xmm0
+    xor     eax, eax
+    xor     ecx, ecx
+.lp:
+    cmp     rax, rdx
+    jae     .done
+    vpmovsxbd ymm1, qword [rsi + rcx]
+    vpmovsxbd ymm2, qword [rsi + rcx + 8]
+    vpmovsxbd ymm3, qword [rsi + rcx + 16]
+    vpmovsxbd ymm4, qword [rsi + rcx + 24]
+    vcvtdq2ps ymm1, ymm1
+    vcvtdq2ps ymm2, ymm2
+    vcvtdq2ps ymm3, ymm3
+    vcvtdq2ps ymm4, ymm4
+    vmulps  ymm1, ymm1, ymm0
+    vmulps  ymm2, ymm2, ymm0
+    vmulps  ymm3, ymm3, ymm0
+    vmulps  ymm4, ymm4, ymm0
+    vaddps  ymm1, ymm1, [rdi + rax*4]
+    vaddps  ymm2, ymm2, [rdi + rax*4 + 32]
+    vaddps  ymm3, ymm3, [rdi + rax*4 + 64]
+    vaddps  ymm4, ymm4, [rdi + rax*4 + 96]
+    vmovups [rdi + rax*4], ymm1
+    vmovups [rdi + rax*4 + 32], ymm2
+    vmovups [rdi + rax*4 + 64], ymm3
+    vmovups [rdi + rax*4 + 96], ymm4
+    add     rax, 32
+    add     rcx, 32
+    jmp     .lp
+.done:
+    ret
+
+
+section .rodata
+align 32
+kv8_pack_perm: dd 0, 4, 1, 5, 2, 6, 3, 7
+kv8_abs_mask:  dd 0x7FFFFFFF
+kv8_f127:      dd 127.0
+kv8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
+kv8_min_i8:    db -127
 
 %if FAST_Q8
 section .rodata
