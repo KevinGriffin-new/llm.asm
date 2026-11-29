@@ -60,12 +60,20 @@ default rel
 %endif
 
 %define Q8_MAX_K 16384
+%define MATMUL_TILE_MAX 4
+%define Q8_XS_STRIDE ((Q8_MAX_K / 32) * 4)
 
 section .text
 
 global matmul_set_fp16
 %if FAST_Q8
 global quantize_x_q8_0
+global quantize_x_q8_0_slot
+global matmul_set_tile
+global matmul_q8_0_range_tile
+global g_tile_n
+global g_tile_ostride
+global g_tile_xstride
 global matmul_set_wq4
 global dequant_row_q4_0
 global matmul_q4_0_range
@@ -161,10 +169,19 @@ dequant_row_q8_0:
 ;   q8_xs[0..K/32] : float32 scale = max_abs / 127.0f
 ; ----------------------------------------------------------------------------
 quantize_x_q8_0:
+    xor     edx, edx                    ; slot 0
+quantize_x_q8_0_slot:
+    ; rdi = x, rsi = K, edx = slot (0..3)
     mov     rcx, rsi
     shr     rcx, 5                      ; nb = K / 32
-    lea     r9, [rel q8_xq]
-    lea     r10, [rel q8_xs]
+    mov     r8d, edx
+    imul    r9, r8, Q8_MAX_K
+    lea     rax, [rel q8_xq]
+    add     r9, rax
+    imul    r10, r8, Q8_XS_STRIDE
+    lea     rax, [rel q8_xs]
+    add     r10, rax
+    ; r11 (xsum) is set below after the constants are loaded — see next patch
 
     vpbroadcastd ymm12, [rel q8_abs_mask]
     vmovss  xmm13, [rel q8_inv_127]
@@ -174,7 +191,9 @@ quantize_x_q8_0:
     vpbroadcastb ymm10, [rel q8_min_i8]
     vpbroadcastb ymm9, [rel q8_one8]
     vpbroadcastw ymm8, [rel q8_one16]
-    lea     r11, [rel q8_xsum]
+    imul    r11, r8, Q8_XS_STRIDE
+    lea     rax, [rel q8_xsum]
+    add     r11, rax
 
     xor     eax, eax                    ; b = 0
     xor     r8d, r8d                    ; x byte offset (b * 128)
@@ -315,6 +334,8 @@ quantize_x_q8_0:
 ;   - 100% bit-for-bit identical per row for ANY partitioning (1T..64T)
 ; ----------------------------------------------------------------------------
 matmul_q8_0_range:
+    cmp     dword [rel g_tile_n], 2
+    jae     matmul_q8_0_range_tile      ; prefill weight-reuse (n = 2..4)
     cmp     dword [rel g_wq4], 0
     jne     matmul_q4_dispatch          ; Q4_0 / Q4_K weights (.asmbin v3)
     push    rbx
@@ -841,6 +862,7 @@ matmul_q4_dispatch:
     je      matmul_q4k_range
     jmp     matmul_q4_0_range
 
+%include "matmul_tile.asm"
 
 %else
 ; ----------------------------------------------------------------------------
@@ -1202,9 +1224,14 @@ g_fp16_scales: resd 1
 g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
 %if FAST_Q8
 alignb 64
-q8_xq:        resb Q8_MAX_K
+q8_xq:        resb Q8_MAX_K * MATMUL_TILE_MAX
 alignb 64
-q8_xs:        resb (Q8_MAX_K / 32) * 4
+q8_xs:        resb Q8_XS_STRIDE * MATMUL_TILE_MAX
 alignb 64
-q8_xsum:      resb (Q8_MAX_K / 32) * 4
+q8_xsum:      resb Q8_XS_STRIDE * MATMUL_TILE_MAX
+alignb 8
+g_tile_n:         resd 1
+                  resd 1
+g_tile_ostride:   resq 1
+g_tile_xstride:   resq 1
 %endif

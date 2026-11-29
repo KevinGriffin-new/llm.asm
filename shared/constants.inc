@@ -105,6 +105,7 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+%define PREFILL_TILE        4
 
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -169,4 +170,5 @@
 %define Q4C_ALL             15
 %define CTX_Q4_TYPE         384         ; uint32: weight type of the Q4 projections (1 Q4_0, 2 Q4_K)
 %define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
-%define CTX_SIZE            392
+%define CTX_BUF_TILE        392         ; prefill-tile workspace (PREFILL_TILE slots)
+%define CTX_SIZE            400
