@@ -109,6 +109,7 @@
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
 %define MAX_CTX_LEN         32768       ; hard cap on KV length (Qwen3 RoPE is 32K+)
+%define PREFILL_TILE        4
 
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -175,4 +176,5 @@
 %define CTX_Q4_EMBED        380         ; uint32: 1 = tied embedding / LM head is Q4_0
 %define CTX_BUF_K_SCALES    392         ; float* [n_layers * n_kv_heads * max_seq] (Q8 KV)
 %define CTX_BUF_V_SCALES    400
-%define CTX_SIZE            416
+%define CTX_BUF_TILE        408         ; prefill-tile workspace (PREFILL_TILE slots)
+%define CTX_SIZE            424

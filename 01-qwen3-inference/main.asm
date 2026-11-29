@@ -33,6 +33,7 @@ extern tok_write_stdout
 extern model_init
 extern model_free
 extern transformer_forward
+extern transformer_prefill_n
 
 section .text
 
@@ -608,16 +609,30 @@ run_tokens:
 .prefill_lp:
     cmp     rbx, r12
     jae     .prefill_done
-    mov     edi, [r14 + rbx*4]          ; token_id
-    mov     rsi, r13                    ; pos
-    lea     rax, [rbx + 1]
-    xor     edx, edx
-    cmp     rax, r12
-    sete    dl                          ; compute_logits = (i == n_prompt - 1)
+    ; --dump-all-logits needs logits at every position, so stay token-at-a-time
     cmp     qword [rel dump_all_fd], 0
-    jl      .pf_fwd
-    mov     edx, 1                      ; dump-all: logits at every position
-.pf_fwd:
+    jge     .pf_one
+    lea     rdi, [r14 + rbx*4]
+    mov     rsi, r13
+    mov     rdx, r12
+    sub     rdx, rbx
+    cmp     rdx, PREFILL_TILE
+    jbe     .pf_n
+    mov     edx, PREFILL_TILE
+.pf_n:
+    mov     r15, rdx
+    xor     ecx, ecx
+    lea     rax, [rbx + r15]
+    cmp     rax, r12
+    sete    cl
+    call    transformer_prefill_n
+    add     rbx, r15
+    add     r13, r15
+    jmp     .prefill_lp
+.pf_one:
+    mov     edi, [r14 + rbx*4]
+    mov     rsi, r13
+    mov     edx, 1
     call    transformer_forward
     mov     rdi, [rel dump_all_fd]
     test    rdi, rdi

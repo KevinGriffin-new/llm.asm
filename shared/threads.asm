@@ -35,6 +35,9 @@ extern sys_detect_cpus
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
+extern quantize_x_q8_0_slot
+extern g_tile_n
+extern g_tile_xstride
 extern gqa_attn_range
 %endif
 
@@ -43,6 +46,7 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_matmul_q8_0_tile
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -304,11 +308,56 @@ tp_shutdown:
     ret
 
 ; ----------------------------------------------------------------------------
+
+; ----------------------------------------------------------------------------
+; void tp_matmul_q8_0_tile(const void *W, const float *x, float *out,
+;                          uint64 M, uint64 K)
+; Same ABI as tp_matmul_q8_0. Caller has already set g_tile_n / strides.
+; Quantizes slots 0..n-1 then reuses the existing row-slice dispatch;
+; matmul_q8_0_range forwards to the tiled kernels when g_tile_n >= 2.
+; ----------------------------------------------------------------------------
+tp_matmul_q8_0_tile:
+%if FAST_Q8
+    cmp     dword [rel g_tile_n], 2
+    jb      tp_matmul_q8_0
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r8
+    push    rbx
+    xor     ebx, ebx
+.qlp:
+    cmp     ebx, [rel g_tile_n]
+    jae     .qd
+    mov     rdi, [rsp + 32]             ; x base (rsi after 4 later pushes + rbx)
+    ; stack after 6 pushes: [0]=rbx [8]=r8 [16]=rcx [24]=rdx [32]=rsi [40]=rdi
+    mov     rax, rbx
+    imul    rax, [rel g_tile_xstride]
+    add     rdi, rax
+    mov     rsi, [rsp + 8]              ; K
+    mov     edx, ebx
+    call    quantize_x_q8_0_slot
+    inc     ebx
+    jmp     .qlp
+.qd:
+    pop     rbx
+    pop     r8
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    jmp     tp_matmul_q8_0.dispatch
+%else
+    jmp     tp_matmul_q8_0
+%endif
+
 ; void tp_matmul_q8_0(const void *W, const float *x, float *out, uint64 M, uint64 K)
 ; rdi = W, rsi = x (f32), rdx = out (f32), rcx = M, r8 = K
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
+    mov     dword [rel g_tile_n], 0
     ; Quantize input vector x[0..K-1] to Q8_0 ONCE for all worker threads
     push    rdi
     push    rsi
@@ -324,6 +373,7 @@ tp_matmul_q8_0:
     pop     rsi
     pop     rdi
 %endif
+.dispatch:
     mov     rax, [rel tp_n_threads]
     cmp     rax, 1
     jle     .single_thread
