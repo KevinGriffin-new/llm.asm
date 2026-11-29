@@ -177,4 +177,12 @@
 %define CTX_BUF_K_SCALES    392         ; float* [n_layers * n_kv_heads * max_seq] (Q8 KV)
 %define CTX_BUF_V_SCALES    400
 %define CTX_BUF_TILE        408         ; prefill-tile workspace (PREFILL_TILE slots)
-%define CTX_SIZE            424
+%define CTX_BUF_BATCH       416         ; scratch for batched verify (SPEC_BATCH_MAX slots)
+%define CTX_BATCH_CAP       424         ; uint64: max positions in CTX_BUF_BATCH
+%define CTX_SIZE            432
+
+; --- Speculative decoding ---
+%define SPEC_BATCH_MAX      8           ; k+1 verify window (default k=4)
+%define SPEC_K_DEFAULT      4
+%define SPEC_K_MIN          1
+%define SPEC_K_MAX          7           ; verify uses k+1 <= SPEC_BATCH_MAX

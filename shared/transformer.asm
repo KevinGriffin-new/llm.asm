@@ -58,15 +58,23 @@ extern tp_matmul_q8_0
 extern tp_gqa_attn
 extern tp_matmul_q8_0_tile
 extern matmul_set_tile
+extern matmul_prepare_batch
+extern matmul_batch_end
 %endif
 
 section .text
 
 global g_ctx
+global g_ctx_draft
+global g_active_ctx
 global model_init
 global model_free
+global model_set_ctx
 global transformer_forward
 global transformer_prefill_n
+global transformer_forward_batch
+global g_fwd_batch_logits
+global g_fwd_batch_stride
 %if FAST_Q8
 global gqa_attn_range
 %endif
@@ -103,6 +111,16 @@ global gqa_attn_range
     and     %1, -64
 %endmacro
 
+; Load the active model context into %1 (defaults to g_ctx)
+%macro LOAD_CTX 1
+    mov     %1, [rel g_active_ctx]
+    test    %1, %1
+    jnz     %%ok
+    lea     %1, [rel g_ctx]
+    mov     [rel g_active_ctx], %1
+%%ok:
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; Linux:      int64 model_init(const char *path, uint64 max_seq_override)
 ; Bare-Metal: int64 model_init(const void *base, uint64 size, uint64 max_seq_override)
@@ -117,7 +135,7 @@ model_init:
     push    r15
     sub     rsp, STAT_SIZE + 8          ; 6 pushes (48) + 152 + 8(ret) = 208 (16B aligned)
 
-    lea     rbx, [rel g_ctx]
+    LOAD_CTX rbx
 %ifdef BARE_METAL
     mov     r15, rdi                    ; base ptr in physical RAM
     mov     r14, rsi                    ; size
@@ -438,6 +456,39 @@ model_init:
     imul    rax, rcx
     add     rbp, rax
 
+    ; Batched verify / prefill-tile scratch (SPEC_BATCH_MAX positions)
+    mov     r8d, SPEC_BATCH_MAX
+    mov     [rbx + CTX_BATCH_CAP], r8
+    mov     rax, [rbx + CTX_DIM]
+    imul    rax, r8
+    shl     rax, 3                      ; x + xb
+    mov     rcx, [rbx + CTX_Q_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]     ; q + 2*kv
+    imul    rcx, r8
+    shl     rcx, 2
+    add     rax, rcx                    ; qkv
+    mov     rcx, [rbx + CTX_Q_DIM]
+    imul    rcx, r8
+    shl     rcx, 2
+    add     rax, rcx                    ; att_out
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    add     rcx, rcx
+    imul    rcx, r8
+    shl     rcx, 2
+    add     rax, rcx                    ; gate + up
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    imul    rcx, r8
+    shl     rcx, 2
+    add     rax, rcx                    ; logits
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    imul    rcx, r8
+    shl     rcx, 2                      ; cos + sin (see comment in forward_batch)
+    add     rax, rcx
+    add     rax, 256                    ; padding / alignment slop
+    ALIGN64 rax
+    ALLOC_BUF CTX_BUF_BATCH, rax
+
     ALIGN64 rbp
     mov     [rbx + CTX_ARENA_SIZE], rbp
 
@@ -461,6 +512,7 @@ model_init:
     add     [rbx + CTX_BUF_V_SCALES], rax
 %endif
     add     [rbx + CTX_BUF_TILE], rax
+    add     [rbx + CTX_BUF_BATCH], rax
 
     ; Precompute exact FP64 RoPE inverse frequencies
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
@@ -509,7 +561,7 @@ model_init:
 ; ----------------------------------------------------------------------------
 model_free:
     push    rbx
-    lea     rbx, [rel g_ctx]
+    LOAD_CTX rbx
     mov     rdi, [rbx + CTX_ARENA_BASE]
     test    rdi, rdi
     jz      .unmap_model
@@ -559,7 +611,7 @@ transformer_forward:
 
     mov     [rsp + 0], rsi              ; pos
     mov     [rsp + 8], rdx              ; compute_logits
-    lea     rbx, [rel g_ctx]
+    LOAD_CTX rbx
 
     ; Precompute att_scale = 1.0f / sqrt(head_dim) and gqa_ratio = n_heads / n_kv_heads
     mov     rax, [rbx + CTX_HEAD_DIM]
@@ -1112,7 +1164,7 @@ gqa_attn_range:
     mov     [rsp + 20], edx             ; gqa_ratio
     mov     [rsp + 24], r8              ; h1
 
-    lea     rbx, [rel g_ctx]
+    LOAD_CTX rbx
 %if KV8
     mov     rbp, [rbx + CTX_HEAD_DIM]   ; int8 step per timestep
     mov     rax, [rbx + CTX_MAX_SEQ]
@@ -1285,6 +1337,704 @@ gqa_attn_range:
 
 %endif
 
+
+; ----------------------------------------------------------------------------
+; void model_set_ctx(void *ctx)
+; rdi = context (NULL -> g_ctx). Also reapplies matmul scale / weight-type flags.
+; ----------------------------------------------------------------------------
+model_set_ctx:
+    test    rdi, rdi
+    jnz     .set
+    lea     rdi, [rel g_ctx]
+.set:
+    mov     [rel g_active_ctx], rdi
+    push    rdi
+    mov     edi, [rdi + CTX_FP16_SCALES]
+    call    matmul_set_fp16
+%if FAST_Q8
+    xor     edi, edi
+    call    matmul_set_wq4
+%endif
+    pop     rdi
+    ret
+
+; ----------------------------------------------------------------------------
+; void transformer_forward_batch(const uint32 *tokens, uint64 n, uint64 start_pos,
+;                                int compute_logits)
+; rdi = tokens, rsi = n, rdx = start_pos, rcx = compute_logits
+;
+; For n>1, each weight matrix is streamed once and applied to all n activations
+; (matmul_prepare_batch). KV is written at start_pos .. start_pos+n-1. When
+; compute_logits != 0, n * vocab logits are stored in the batch logits area
+; and the last row is copied to CTX_BUF_LOGITS for pick_next_token.
+; n is clamped to CTX_BATCH_CAP. n<=1 falls back to transformer_forward.
+; ----------------------------------------------------------------------------
+transformer_forward_batch:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 312                    ; 48+312+8=368 (16B aligned)
+    ; [rsp+0]   tokens
+    ; [rsp+8]   n
+    ; [rsp+16]  start_pos
+    ; [rsp+24]  compute_logits
+    ; [rsp+32]  layer
+    ; [rsp+40..120] layer tensor pointers (see transformer_forward)
+    ; [rsp+128] att_scale (f32), [rsp+132] gqa_ratio (u32)
+    ; [rsp+136] layer_kv_base
+    ; [rsp+144] p_x
+    ; [rsp+152] p_xb
+    ; [rsp+160] p_qkv
+    ; [rsp+168] p_att
+    ; [rsp+176] p_gu
+    ; [rsp+184] p_logits
+    ; [rsp+192] p_cos
+    ; [rsp+200] p_sin
+    ; [rsp+208] stride_x
+    ; [rsp+216] stride_qkv
+    ; [rsp+224] stride_att
+    ; [rsp+232] stride_gu
+    ; [rsp+240] stride_logits
+    ; [rsp+248] stride_cs
+    ; [rsp+256] saved_q
+    ; [rsp+264] saved_k
+    ; [rsp+272] saved_v
+    ; [rsp+280] saved_att
+    ; [rsp+288] saved_cos
+    ; [rsp+296] saved_sin
+
+    cmp     rsi, 1
+    ja      .batch
+    test    rsi, rsi
+    jz      .leave
+    mov     edi, [rdi]
+    mov     rsi, rdx
+    mov     rdx, rcx
+    call    transformer_forward
+    jmp     .leave
+
+.batch:
+    LOAD_CTX rbx
+    cmp     rsi, [rbx + CTX_BATCH_CAP]
+    jbe     .n_ok
+    mov     rsi, [rbx + CTX_BATCH_CAP]
+.n_ok:
+    mov     [rsp + 0], rdi
+    mov     [rsp + 8], rsi
+    mov     [rsp + 16], rdx
+    mov     [rsp + 24], rcx
+
+    ; Carve CTX_BUF_BATCH into per-tensor regions
+    mov     rax, [rbx + CTX_BUF_BATCH]
+    mov     [rsp + 144], rax            ; p_x
+    mov     r8, [rsp + 8]               ; n
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    mov     [rsp + 208], rcx            ; stride_x
+    imul    rcx, r8
+    add     rax, rcx
+    mov     [rsp + 152], rax            ; p_xb
+    add     rax, rcx
+
+    mov     rcx, [rbx + CTX_Q_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    shl     rcx, 2
+    mov     [rsp + 216], rcx            ; stride_qkv
+    mov     [rsp + 160], rax            ; p_qkv
+    imul    rcx, r8
+    add     rax, rcx
+
+    mov     rcx, [rbx + CTX_Q_DIM]
+    shl     rcx, 2
+    mov     [rsp + 224], rcx            ; stride_att
+    mov     [rsp + 168], rax            ; p_att
+    imul    rcx, r8
+    add     rax, rcx
+
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    add     rcx, rcx
+    shl     rcx, 2
+    mov     [rsp + 232], rcx            ; stride_gu
+    mov     [rsp + 176], rax            ; p_gu
+    imul    rcx, r8
+    add     rax, rcx
+
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    shl     rcx, 2
+    mov     [rsp + 240], rcx            ; stride_logits
+    mov     [rsp + 184], rax            ; p_logits
+    imul    rcx, r8
+    add     rax, rcx
+
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shr     rcx, 1
+    shl     rcx, 2
+    mov     [rsp + 248], rcx            ; stride_cs
+    mov     [rsp + 192], rax            ; p_cos
+    imul    rcx, r8
+    add     rax, rcx
+    mov     [rsp + 200], rax            ; p_sin
+
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    vcvtsi2ss xmm0, xmm0, rax
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss  xmm1, [rel t_one]
+    vdivss  xmm1, xmm1, xmm0
+    vmovss  [rsp + 128], xmm1
+    mov     rax, [rbx + CTX_N_HEADS]
+    xor     edx, edx
+    div     qword [rbx + CTX_N_KV_HEADS]
+    mov     [rsp + 132], eax
+
+    mov     rax, [rbx + CTX_BUF_Q]
+    mov     [rsp + 256], rax
+    mov     rax, [rbx + CTX_BUF_K]
+    mov     [rsp + 264], rax
+    mov     rax, [rbx + CTX_BUF_V]
+    mov     [rsp + 272], rax
+    mov     rax, [rbx + CTX_BUF_ATT_OUT]
+    mov     [rsp + 280], rax
+    mov     rax, [rbx + CTX_BUF_COS]
+    mov     [rsp + 288], rax
+    mov     rax, [rbx + CTX_BUF_SIN]
+    mov     [rsp + 296], rax
+
+    ; --- Embed + RoPE tables for every position ---
+    xor     r12d, r12d
+.emb_lp:
+    cmp     r12, [rsp + 8]
+    jae     .emb_done
+    mov     rax, [rsp + 0]
+    mov     edi, [rax + r12*4]
+    mov     rax, [rbx + CTX_DIM]
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rdx, rax
+    shr     rdx, cl
+    mov     ecx, [rbx + CTX_Q4_EMBED]
+    mov     r8, rax
+    shr     r8, cl
+    add     rdx, r8
+    imul    rdi, rdx
+    add     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, r12
+    imul    rsi, [rsp + 208]
+    add     rsi, [rsp + 144]
+    mov     rdx, rax
+%if FAST_Q8
+    test    ecx, ecx
+    jz      .emb_q8
+    call    dequant_row_q4_0
+    jmp     .emb_row_done
+.emb_q8:
+%endif
+    call    dequant_row_q8_0
+.emb_row_done:
+    mov     rax, r12
+    imul    rax, [rsp + 248]
+    mov     rdi, [rsp + 192]
+    add     rdi, rax
+    mov     rsi, [rsp + 200]
+    add     rsi, rax
+    mov     rdx, [rbx + CTX_BUF_INV_FREQ]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shr     rcx, 1
+    mov     r8, [rsp + 16]
+    add     r8, r12
+    call    compute_rope_cs
+    inc     r12
+    jmp     .emb_lp
+.emb_done:
+
+    ; --- Layer loop ---
+    mov     qword [rsp + 32], 0
+.layer_lp:
+    mov     rax, [rsp + 32]
+    cmp     rax, [rbx + CTX_N_LAYERS]
+    jae     .layers_done
+
+    imul    rax, [rbx + CTX_LAYER_STRIDE]
+    add     rax, [rbx + CTX_LAYERS_PTR]
+    mov     [rsp + 40], rax             ; in_norm
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rsp + 48], rax             ; q_norm
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rsp + 56], rax             ; k_norm
+    add     rax, rcx
+    mov     [rsp + 64], rax             ; post_norm
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_QKV
+    ALIGN64 rax
+    mov     [rsp + 72], rax             ; q_proj
+    mov     rcx, [rbx + CTX_Q_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rsp + 80], rax             ; k_proj
+    mov     rcx, [rbx + CTX_KV_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rsp + 88], rax             ; v_proj
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rsp + 96], rax             ; o_proj
+    ROW_STRIDE r13, [rbx + CTX_Q_DIM], Q4C_O
+    imul    r13, [rbx + CTX_DIM]
+    add     rax, r13
+    ALIGN64 rax
+    mov     [rsp + 104], rax            ; gate_proj
+    ROW_STRIDE r12, [rbx + CTX_DIM], Q4C_GU
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rsp + 112], rax            ; up_proj
+    add     rax, rcx
+    ALIGN64 rax
+    mov     [rsp + 120], rax            ; down_proj
+
+    ; Input RMSNorm for every j: p_xb[j] = rmsnorm(p_x[j], in_norm)
+    xor     r12d, r12d
+.rms_in_lp:
+    cmp     r12, [rsp + 8]
+    jae     .rms_in_done
+    mov     rax, r12
+    imul    rax, [rsp + 208]
+    mov     rdi, [rsp + 152]
+    add     rdi, rax
+    mov     rsi, [rsp + 144]
+    add     rsi, rax
+    mov     rdx, [rsp + 40]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    inc     r12
+    jmp     .rms_in_lp
+.rms_in_done:
+
+    ; Fused QKV matmul, batched
+    SET_WQ4 Q4C_QKV
+    mov     rdi, [rsp + 152]            ; x = p_xb
+    mov     rsi, [rbx + CTX_DIM]
+    mov     rdx, [rsp + 8]
+    mov     rcx, [rsp + 208]
+    mov     r8, [rsp + 216]
+    call    matmul_prepare_batch
+    mov     rdi, [rsp + 72]             ; q_proj (contiguous k,v)
+    mov     rsi, [rsp + 152]
+    mov     rdx, [rsp + 160]
+    mov     rcx, [rbx + CTX_Q_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    mov     r8, [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+    call    matmul_batch_end
+
+    ; Per-position: QK-norm, RoPE, KV store, GQA attention
+    xor     r12d, r12d
+.pos_lp:
+    cmp     r12, [rsp + 8]
+    jae     .pos_done
+
+    ; Point ctx single-token buffers at this position's slices
+    mov     rax, r12
+    imul    rax, [rsp + 216]
+    add     rax, [rsp + 160]            ; qkv[j]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rcx, [rbx + CTX_Q_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rbx + CTX_BUF_K], rax
+    mov     rcx, [rbx + CTX_KV_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rbx + CTX_BUF_V], rax
+    mov     rax, r12
+    imul    rax, [rsp + 224]
+    add     rax, [rsp + 168]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    mov     rax, r12
+    imul    rax, [rsp + 248]
+    mov     rcx, [rsp + 192]
+    add     rcx, rax
+    mov     [rbx + CTX_BUF_COS], rcx
+    mov     rcx, [rsp + 200]
+    add     rcx, rax
+    mov     [rbx + CTX_BUF_SIN], rcx
+
+    ; QK-Norm
+    mov     r13, [rbx + CTX_BUF_Q]
+    mov     r14, [rbx + CTX_N_HEADS]
+    mov     r15, [rbx + CTX_HEAD_DIM]
+    shl     r15, 2
+.qnorm_lp:
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rsp + 48]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r13, r15
+    dec     r14
+    jnz     .qnorm_lp
+    mov     r13, [rbx + CTX_BUF_K]
+    mov     r14, [rbx + CTX_N_KV_HEADS]
+.knorm_lp:
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rsp + 56]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r13, r15
+    dec     r14
+    jnz     .knorm_lp
+
+    mov     rdi, [rbx + CTX_BUF_Q]
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     rcx, [rbx + CTX_N_HEADS]
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+    mov     rdi, [rbx + CTX_BUF_K]
+    mov     rsi, [rbx + CTX_BUF_COS]
+    mov     rdx, [rbx + CTX_BUF_SIN]
+    mov     rcx, [rbx + CTX_N_KV_HEADS]
+    mov     r8, [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+
+    ; Store K,V at cache[l, kv_h, pos+j, hd]
+    mov     rax, [rsp + 32]             ; l
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+%if !(KV8 && FAST_Q8)
+    shl     rax, 2
+%endif
+    mov     [rsp + 136], rax
+%if KV8
+    ; Head-major Q8 KV: int8 cache + fp32 scale. r12 = j must be preserved.
+    push    r12
+    mov     r14, [rbx + CTX_HEAD_DIM]   ; int8 bytes per head
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14                    ; kv_head_data_stride
+    mov     rcx, [rsp + 24]             ; pos (rsp+16, +8 for the push)
+    add     rcx, [rsp]                  ; + j
+    imul    rcx, r14
+    add     rax, rcx
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     r8,  [rbx + CTX_BUF_V_CACHE]
+    add     r8,  rax
+    mov     rax, [rsp + 40]             ; l (rsp+32+8)
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    add     rax, [rsp + 24]             ; pos
+    add     rax, [rsp]                  ; + j
+    shl     rax, 2
+    mov     r11, [rbx + CTX_BUF_K_SCALES]
+    add     r11, rax
+    mov     r10, [rbx + CTX_BUF_V_SCALES]
+    add     r10, rax
+    mov     rsi, [rbx + CTX_BUF_K]
+    mov     r9,  [rbx + CTX_BUF_V]
+    mov     rbp, [rbx + CTX_N_KV_HEADS]
+    mov     r13, [rbx + CTX_MAX_SEQ]
+    shl     r13, 2                      ; scale_head_stride
+.kv_head_lp:
+    push    rdi
+    push    r8
+    push    rsi
+    push    r9
+    push    r11
+    push    r10
+    mov     rdi, [rsp + 24]             ; src K
+    mov     rsi, [rsp + 40]             ; dest K
+    mov     rdx, [rsp + 8]              ; scale K
+    mov     rcx, r14
+    call    quantize_vec_q8
+    mov     rdi, [rsp + 16]             ; src V
+    mov     rsi, [rsp + 32]             ; dest V
+    mov     rdx, [rsp]                  ; scale V
+    mov     rcx, r14
+    call    quantize_vec_q8
+    pop     r10
+    pop     r11
+    pop     r9
+    pop     rsi
+    pop     r8
+    pop     rdi
+    lea     rsi, [rsi + r14*4]
+    lea     r9,  [r9  + r14*4]
+    add     rdi, r15
+    add     r8,  r15
+    add     r11, r13
+    add     r10, r13
+    dec     rbp
+    jnz     .kv_head_lp
+    pop     r12
+%else
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    shl     r14, 2                      ; head_bytes
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14                    ; kv_head_stride
+    mov     rcx, [rsp + 16]
+    add     rcx, r12                    ; pos + j
+    imul    rcx, r14
+    add     rax, rcx
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rdx, [rbx + CTX_BUF_V_CACHE]
+    add     rdx, rax
+    mov     rsi, [rbx + CTX_BUF_K]
+    mov     r8, [rbx + CTX_BUF_V]
+    mov     rbp, [rbx + CTX_N_KV_HEADS]
+.kv_head_lp:
+    xor     r9d, r9d
+.kv_copy_lp:
+    cmp     r9, r14
+    jae     .kv_head_next
+    vmovups ymm0, [rsi + r9]
+    vmovups ymm1, [r8 + r9]
+    vmovups [rdi + r9], ymm0
+    vmovups [rdx + r9], ymm1
+    add     r9, 32
+    jmp     .kv_copy_lp
+.kv_head_next:
+    add     rsi, r14
+    add     r8, r14
+    add     rdi, r15
+    add     rdx, r15
+    dec     rbp
+    jnz     .kv_head_lp
+%endif
+
+    ; GQA attention at pos+j
+    mov     rdi, [rsp + 136]
+    mov     rsi, [rsp + 16]
+    add     rsi, r12
+    mov     edx, [rsp + 132]
+    shl     rdx, 32
+    mov     eax, [rsp + 128]
+    or      rdx, rax
+    mov     rcx, [rbx + CTX_N_HEADS]
+    call    tp_gqa_attn
+
+    inc     r12
+    jmp     .pos_lp
+.pos_done:
+
+    ; Restore att_out pointer base for the O matmul (batch of att rows)
+    ; O-proj: p_xb[j] = o_proj @ p_att[j]; residual into p_x[j]
+    SET_WQ4 Q4C_O
+    mov     rdi, [rsp + 168]            ; x = p_att
+    mov     rsi, [rbx + CTX_Q_DIM]
+    mov     rdx, [rsp + 8]
+    mov     rcx, [rsp + 224]
+    mov     r8, [rsp + 208]
+    call    matmul_prepare_batch
+    mov     rdi, [rsp + 96]
+    mov     rsi, [rsp + 168]
+    mov     rdx, [rsp + 152]            ; p_xb
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8, [rbx + CTX_Q_DIM]
+    call    tp_matmul_q8_0
+    call    matmul_batch_end
+
+    xor     r12d, r12d
+.ores_lp:
+    cmp     r12, [rsp + 8]
+    jae     .ores_done
+    mov     rax, r12
+    imul    rax, [rsp + 208]
+    mov     rdi, [rsp + 144]
+    add     rdi, rax
+    mov     rsi, [rsp + 152]
+    add     rsi, rax
+    mov     rdx, [rbx + CTX_DIM]
+    call    vec_add_avx2
+    inc     r12
+    jmp     .ores_lp
+.ores_done:
+
+    ; Post-attn RMSNorm
+    xor     r12d, r12d
+.rms_p_lp:
+    cmp     r12, [rsp + 8]
+    jae     .rms_p_done
+    mov     rax, r12
+    imul    rax, [rsp + 208]
+    mov     rdi, [rsp + 152]
+    add     rdi, rax
+    mov     rsi, [rsp + 144]
+    add     rsi, rax
+    mov     rdx, [rsp + 64]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    inc     r12
+    jmp     .rms_p_lp
+.rms_p_done:
+
+    ; Fused gate+up
+    SET_WQ4 Q4C_GU
+    mov     rdi, [rsp + 152]
+    mov     rsi, [rbx + CTX_DIM]
+    mov     rdx, [rsp + 8]
+    mov     rcx, [rsp + 208]
+    mov     r8, [rsp + 232]
+    call    matmul_prepare_batch
+    mov     rdi, [rsp + 104]
+    mov     rsi, [rsp + 152]
+    mov     rdx, [rsp + 176]
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    add     rcx, rcx
+    mov     r8, [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+    call    matmul_batch_end
+
+    xor     r12d, r12d
+.silu_lp:
+    cmp     r12, [rsp + 8]
+    jae     .silu_done
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 2                      ; hidden bytes
+    mov     rdi, r12
+    imul    rdi, [rsp + 232]
+    add     rdi, [rsp + 176]            ; gate[j]
+    lea     rsi, [rdi + rax]            ; up[j] (gate and up are contiguous in a GU row)
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    call    silu_mul_avx2
+    inc     r12
+    jmp     .silu_lp
+.silu_done:
+
+    ; down_proj + residual
+    SET_WQ4 Q4C_DOWN
+    ; x is gate[j] (first half of GU row), stride_gu = 2*hidden*4
+    mov     rdi, [rsp + 176]
+    mov     rsi, [rbx + CTX_HIDDEN_DIM]
+    mov     rdx, [rsp + 8]
+    mov     rcx, [rsp + 232]
+    mov     r8, [rsp + 208]
+    call    matmul_prepare_batch
+    mov     rdi, [rsp + 120]
+    mov     rsi, [rsp + 176]
+    mov     rdx, [rsp + 152]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8, [rbx + CTX_HIDDEN_DIM]
+    call    tp_matmul_q8_0
+    call    matmul_batch_end
+
+    xor     r12d, r12d
+.dres_lp:
+    cmp     r12, [rsp + 8]
+    jae     .dres_done
+    mov     rax, r12
+    imul    rax, [rsp + 208]
+    mov     rdi, [rsp + 144]
+    add     rdi, rax
+    mov     rsi, [rsp + 152]
+    add     rsi, rax
+    mov     rdx, [rbx + CTX_DIM]
+    call    vec_add_avx2
+    inc     r12
+    jmp     .dres_lp
+.dres_done:
+
+    inc     qword [rsp + 32]
+    jmp     .layer_lp
+
+.layers_done:
+    ; Restore ctx single-token buffer pointers
+    mov     rax, [rsp + 256]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, [rsp + 264]
+    mov     [rbx + CTX_BUF_K], rax
+    mov     rax, [rsp + 272]
+    mov     [rbx + CTX_BUF_V], rax
+    mov     rax, [rsp + 280]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    mov     rax, [rsp + 288]
+    mov     [rbx + CTX_BUF_COS], rax
+    mov     rax, [rsp + 296]
+    mov     [rbx + CTX_BUF_SIN], rax
+
+    cmp     qword [rsp + 24], 0
+    je      .leave
+
+    ; Final RMSNorm + tied LM head, batched
+    xor     r12d, r12d
+.fnorm_lp:
+    cmp     r12, [rsp + 8]
+    jae     .fnorm_done
+    mov     rax, r12
+    imul    rax, [rsp + 208]
+    mov     rdi, [rsp + 144]
+    add     rdi, rax
+    mov     rsi, rdi
+    mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    inc     r12
+    jmp     .fnorm_lp
+.fnorm_done:
+
+%if FAST_Q8
+    mov     edi, [rbx + CTX_Q4_EMBED]
+    call    matmul_set_wq4
+%endif
+    mov     rdi, [rsp + 144]
+    mov     rsi, [rbx + CTX_DIM]
+    mov     rdx, [rsp + 8]
+    mov     rcx, [rsp + 208]
+    mov     r8, [rsp + 240]
+    call    matmul_prepare_batch
+    mov     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, [rsp + 144]
+    mov     rdx, [rsp + 184]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     r8, [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+    call    matmul_batch_end
+
+    ; Publish batch logits and copy the last row into CTX_BUF_LOGITS
+    mov     rax, [rsp + 184]
+    mov     [rel g_fwd_batch_logits], rax
+    mov     rax, [rsp + 240]
+    mov     [rel g_fwd_batch_stride], rax
+    cld
+    mov     rax, [rsp + 8]
+    dec     rax
+    imul    rax, [rsp + 240]
+    add     rax, [rsp + 184]
+    mov     rsi, rax
+    mov     rdi, [rbx + CTX_BUF_LOGITS]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    shl     rcx, 2
+    rep     movsb
+
+.leave:
+    vzeroupper
+    add     rsp, 312
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
@@ -1597,8 +2347,84 @@ transformer_prefill_n:
     mov     rax, [rsp + 32]             ; l
     imul    rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
+%if !(KV8 && FAST_Q8)
     shl     rax, 2
+%endif
     mov     [rsp + 136], rax            ; layer_kv_base
+    ; Compute src K and V in the tile workspace (r13 = t, must be preserved)
+    mov     rsi, r13
+    imul    rsi, [rsp + 168]
+    add     rsi, [rsp + 160]
+    mov     r8, [rbx + CTX_Q_DIM]
+    shl     r8, 2
+    add     rsi, r8                     ; src K
+    mov     r8, r13
+    imul    r8, [rsp + 168]
+    add     r8, [rsp + 160]
+    mov     r9, [rbx + CTX_Q_DIM]
+    add     r9, [rbx + CTX_KV_DIM]
+    shl     r9, 2
+    add     r8, r9                      ; src V
+%if KV8
+    push    r13
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14
+    mov     rcx, [rsp + 16]             ; pos0 (rsp+8 + 8)
+    add     rcx, [rsp]                  ; + t
+    imul    rcx, r14
+    add     rax, rcx
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     r9,  [rbx + CTX_BUF_V_CACHE]
+    add     r9,  rax
+    ; r8 is still src V, rsi src K
+    mov     rax, [rsp + 40]             ; l (rsp+32+8)
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    add     rax, [rsp + 16]             ; pos0
+    add     rax, [rsp]                  ; + t
+    shl     rax, 2
+    mov     r11, [rbx + CTX_BUF_K_SCALES]
+    add     r11, rax
+    mov     r10, [rbx + CTX_BUF_V_SCALES]
+    add     r10, rax
+    mov     r12, [rbx + CTX_N_KV_HEADS]
+    mov     r13, [rbx + CTX_MAX_SEQ]
+    shl     r13, 2
+.kv_head_lp:
+    push    rdi
+    push    r9
+    push    rsi
+    push    r8
+    push    r11
+    push    r10
+    mov     rdi, [rsp + 24]             ; src K
+    mov     rsi, [rsp + 40]             ; dest K
+    mov     rdx, [rsp + 8]              ; scale K
+    mov     rcx, r14
+    call    quantize_vec_q8
+    mov     rdi, [rsp + 16]             ; src V
+    mov     rsi, [rsp + 32]             ; dest V
+    mov     rdx, [rsp]                  ; scale V
+    mov     rcx, r14
+    call    quantize_vec_q8
+    pop     r10
+    pop     r11
+    pop     r8
+    pop     rsi
+    pop     r9
+    pop     rdi
+    lea     rsi, [rsi + r14*4]
+    lea     r8,  [r8  + r14*4]
+    add     rdi, r15
+    add     r9,  r15
+    add     r11, r13
+    add     r10, r13
+    dec     r12
+    jnz     .kv_head_lp
+    pop     r13
+%else
     mov     r14, [rbx + CTX_HEAD_DIM]
     shl     r14, 2
     mov     r15, [rbx + CTX_MAX_SEQ]
@@ -1611,20 +2437,7 @@ transformer_prefill_n:
     add     rdi, rax
     mov     rdx, [rbx + CTX_BUF_V_CACHE]
     add     rdx, rax
-    mov     rsi, r13
-    imul    rsi, [rsp + 168]
-    add     rsi, [rsp + 160]
-    mov     rax, [rbx + CTX_Q_DIM]
-    shl     rax, 2
-    add     rsi, rax                    ; K
-    mov     r8, r13
-    imul    r8, [rsp + 168]
-    add     r8, [rsp + 160]
-    mov     rax, [rbx + CTX_Q_DIM]
-    add     rax, [rbx + CTX_KV_DIM]
-    shl     rax, 2
-    add     r8, rax                     ; V
-    ; rsi already = K. r14=head_bytes, r15=kv_head_stride
+    ; rsi, r8 already src K/V
     mov     r12, [rbx + CTX_N_KV_HEADS]
 .kv_copy:
     xor     r9d, r9d
@@ -1644,6 +2457,7 @@ transformer_prefill_n:
     add     rdx, r15
     dec     r12
     jnz     .kv_copy
+%endif
 
     ; Attention: temporarily retarget CTX_BUF_Q and CTX_BUF_ATT_OUT
     mov     rax, [rbx + CTX_BUF_Q]
@@ -1866,6 +2680,7 @@ transformer_prefill_n:
 %endif
 
 
+
 section .rodata
 align 4
 t_one: dd 1.0
@@ -1873,3 +2688,8 @@ t_one: dd 1.0
 section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
+alignb 64
+g_ctx_draft: resb CTX_SIZE
+g_active_ctx: resq 1
+g_fwd_batch_logits: resq 1
+g_fwd_batch_stride: resq 1

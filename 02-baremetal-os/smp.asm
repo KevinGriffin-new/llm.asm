@@ -30,6 +30,7 @@ extern quantize_x_q8_0
 extern quantize_x_q8_0_slot
 extern g_tile_n
 extern g_tile_xstride
+extern g_batch_n
 extern gqa_attn_range
 %endif
 
@@ -717,9 +718,10 @@ tp_matmul_q8_0_tile:
 ; ----------------------------------------------------------------------------
 tp_matmul_q8_0:
 %if FAST_Q8
-    ; Decode / single-token: force the untiled kernel
+    ; Decode / single-token: force the untiled kernel, unless a batch is armed
     mov     dword [rel g_tile_n], 0
-    ; Quantize input vector x[0..K-1] to Q8_0 ONCE before waking AP cores
+    cmp     dword [rel g_batch_n], 1
+    jg      .skip_quant
     push    rdi
     push    rsi
     push    rdx
@@ -733,6 +735,7 @@ tp_matmul_q8_0:
     pop     rdx
     pop     rsi
     pop     rdi
+.skip_quant:
 %endif
 .dispatch:
     mov     rax, [rel tp_n_threads]
