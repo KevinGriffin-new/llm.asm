@@ -85,6 +85,8 @@ def main():
     ap.add_argument("--iso", default=None)
     a = ap.parse_args()
     a.iso = None
+    a.disk = None
+    a.uefi = False
     a.mode = "gen"
 
     if a.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
