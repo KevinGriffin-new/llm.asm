@@ -6,13 +6,17 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   gen    : boot with a batch prompt (prompt=... shutdown=1), check the banner,
            the generated text and the prefill/decode stats lines.
 
-Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
+Boots -kernel/-initrd (default), a GRUB ISO (--iso), or a partitioned
+stick image (--disk; add --uefi to boot it through OVMF). Uses KVM when
 available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
 
 Examples:
   scripts/test_qemu_boot.py gen --model models/qwen3-0.6b-q8_0.asmbin \
       --expect-model Qwen3-0.6B --accel kvm --expect-text assist
   scripts/test_qemu_boot.py banner --iso build/asm-llm-os.iso --accel kvm
+  scripts/test_qemu_boot.py banner --disk build/asm-llm-os-stick.img --accel tcg \
+      --expect-model Qwen3-0.6B --expect-quant Q8_0
+  scripts/test_qemu_boot.py banner --disk build/asm-llm-os-stick.img --uefi --accel tcg
 
 Exit status 0 = all assertions passed, 1 = assertion failed, 2 = usage/setup.
 """
@@ -41,6 +45,14 @@ def build_cmd(a):
     cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
         cmd += ["-cdrom", a.iso, "-boot", "d"]
+    elif a.disk:
+        if a.uefi:
+            cmd += [
+                "-drive", f"if=pflash,format=raw,readonly=on,file={a._ovmf_code}",
+                "-drive", f"if=pflash,format=raw,file={a._ovmf_vars}",
+                "-net", "none",
+            ]
+        cmd += ["-drive", f"file={a.disk},format=raw", "-boot", "order=c"]
     else:
         cmd += ["-kernel", a.kernel, "-initrd", a.model]
         if a.mode == "gen":
@@ -102,6 +114,13 @@ def main():
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
+    ap.add_argument("--disk", help="boot this partitioned stick image (banner mode only)")
+    ap.add_argument("--uefi", action="store_true",
+                    help="boot --disk through OVMF (UEFI) instead of SeaBIOS")
+    ap.add_argument("--ovmf-code", default=os.environ.get("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd"),
+                    help="OVMF code firmware for --uefi")
+    ap.add_argument("--ovmf-vars", default=os.environ.get("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+                    help="OVMF vars template for --uefi (copied to a temp file)")
     ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
@@ -117,12 +136,34 @@ def main():
     ap.add_argument("--log", help="write raw serial output here")
     a = ap.parse_args()
 
-    if a.iso and a.mode == "gen":
-        ap.error("--iso supports banner mode only (the ISO's cmdline is fixed at build time)")
-    for path in ([a.iso] if a.iso else [a.kernel, a.model]):
+    if a.iso and a.disk:
+        ap.error("use only one of --iso and --disk")
+    if a.uefi and not a.disk:
+        ap.error("--uefi requires --disk")
+    if (a.iso or a.disk) and a.mode == "gen":
+        ap.error("--iso/--disk support banner mode only (the image cmdline is fixed at build time)")
+    if a.iso:
+        needed = [a.iso]
+    elif a.disk:
+        needed = [a.disk]
+    else:
+        needed = [a.kernel, a.model]
+    for path in needed:
         if not os.path.isfile(path):
             print(f"error: missing file: {path}", file=sys.stderr)
             return 2
+    a._ovmf_code = a._ovmf_vars = None
+    if a.uefi:
+        for label, path in (("OVMF code", a.ovmf_code), ("OVMF vars", a.ovmf_vars)):
+            if not os.path.isfile(path):
+                print(f"error: --uefi needs {label} at {path}", file=sys.stderr)
+                return 2
+        import shutil, tempfile
+        vf = tempfile.NamedTemporaryFile(prefix="ovmf-vars-", suffix=".fd", delete=False)
+        vf.close()
+        shutil.copyfile(a.ovmf_vars, vf.name)
+        a._ovmf_code = a.ovmf_code
+        a._ovmf_vars = vf.name
     if a.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         print("error: --accel kvm but /dev/kvm is not accessible", file=sys.stderr)
         return 2
@@ -145,7 +186,7 @@ def main():
 
     check(seen, f"reached {'prompt' if a.mode == 'banner' else 'end of generation'} within {timeout}s")
     m = BANNER_RE.search(buf)
-    check(m is not None, "banner has `Model : Qwen3-<N>B <Q8_0|Q4_0> (<MiB> MiB @ <addr>, <L>L, ctx=<N>)`")
+    check(m is not None, "banner has `Model : Qwen3-<N>B <Q8_0|Q4_0|Q4_K>[-mix|-all] (<MiB> MiB @ <addr>, <L>L, ctx=<N>)`")
     if m:
         name, quant, mib, _, layers, ctx = m.groups()
         print(f"[test] banner: model={name.decode()} quant={quant.decode()} size={mib.decode()} MiB layers={layers.decode()} ctx={ctx.decode()}")
