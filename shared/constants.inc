@@ -93,6 +93,7 @@
 %define TOK_THINK_END       151668
 %define TOK_USER            872
 %define TOK_ASSISTANT       77091
+%define TOK_SYSTEM          8948        ; "system" (Qwen3 chat role)
 %define TOK_NL              198
 %define TOK_NL2             271
 
@@ -101,6 +102,7 @@
 %define WORKER_STACK_SIZE   65536
 %define MAX_PROMPT_TOKENS   8192
 %define MAX_GEN_TOKENS      8192
+%define MAX_CTX_LEN         32768       ; hard cap on KV length (Qwen3 RoPE is 32K+)
 
 ; --- Runtime Context Struct (g_ctx, 256 bytes in .bss) ---
 %define CTX_MMAP_BASE       0
@@ -156,4 +158,6 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_SIZE            384
+%define CTX_BUF_K_SCALES    384         ; float* [n_layers * n_kv_heads * max_seq] (Q8 KV)
+%define CTX_BUF_V_SCALES    392
+%define CTX_SIZE            400

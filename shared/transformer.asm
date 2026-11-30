@@ -18,6 +18,10 @@ default rel
 %define FAST_Q8 1
 %endif
 
+%ifndef KV8
+%define KV8 1
+%endif
+
 %ifndef BARE_METAL
 extern sys_openat_ro
 extern sys_close
@@ -39,6 +43,11 @@ extern matmul_set_fp16
 extern dequant_row_q8_0
 extern dot_f32_avx2
 extern saxpy_f32_avx2
+%if KV8 && FAST_Q8
+extern quantize_vec_q8
+extern dot_f32_i8_avx2
+extern saxpy_i8_f32_avx2
+%endif
 
 extern tp_matmul_q8_0
 %if FAST_Q8
@@ -163,11 +172,18 @@ model_init:
     mov     [rbx + CTX_VOCAB_SIZE], rax
     mov     eax, [r15 + HDR_MAX_SEQ_LEN]
     test    r12, r12
-    jz      .use_hdr_seq
-    cmp     r12, rax
-    ja      .use_hdr_seq
-    mov     rax, r12
-.use_hdr_seq:
+    jz      .clamp_seq
+    mov     rax, r12                    ; allow override above the header (RoPE is computed per pos)
+.clamp_seq:
+    cmp     rax, 1
+    jae     .seq_lo_ok
+    mov     rax, 1
+.seq_lo_ok:
+    mov     rcx, MAX_CTX_LEN
+    cmp     rax, rcx
+    jbe     .seq_ok
+    mov     rax, rcx
+.seq_ok:
     mov     [rbx + CTX_MAX_SEQ], rax
 
     mov     rax, [r15 + HDR_LAYER_STRIDE]
@@ -276,13 +292,31 @@ model_init:
     ALLOC_BUF CTX_BUF_PROMPT, MAX_PROMPT_TOKENS * 4
     ALLOC_BUF CTX_BUF_GEN,    MAX_GEN_TOKENS * 4
 
-    ; KV-cache: each is n_layers * max_seq * kv_dim * 4 bytes
+%if KV8 && FAST_Q8
+    ; Q8 KV-cache: n_layers * max_seq * kv_dim int8 bytes each (head-major)
+    mov     rax, [rbx + CTX_N_LAYERS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    ALLOC_BUF CTX_BUF_K_CACHE, rax
+    ALLOC_BUF CTX_BUF_V_CACHE, rax
+    ; Per-head per-position fp32 scales
+    mov     rax, [rbx + CTX_N_LAYERS]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    ALLOC_BUF CTX_BUF_K_SCALES, rax
+    ALLOC_BUF CTX_BUF_V_SCALES, rax
+%else
+    ; FP32 KV-cache: each is n_layers * max_seq * kv_dim * 4 bytes
     mov     rax, [rbx + CTX_N_LAYERS]
     imul    rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
     shl     rax, 2
     ALLOC_BUF CTX_BUF_K_CACHE, rax
     ALLOC_BUF CTX_BUF_V_CACHE, rax
+    mov     qword [rbx + CTX_BUF_K_SCALES], 0
+    mov     qword [rbx + CTX_BUF_V_SCALES], 0
+%endif
 
     ALIGN64 rbp
     mov     [rbx + CTX_ARENA_SIZE], rbp
@@ -302,6 +336,10 @@ model_init:
     add     rcx, 8
     dec     edx
     jnz     .reloc_lp
+%if KV8 && FAST_Q8
+    add     [rbx + CTX_BUF_K_SCALES], rax
+    add     [rbx + CTX_BUF_V_SCALES], rax
+%endif
 
     ; Precompute exact FP64 RoPE inverse frequencies
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
@@ -572,15 +610,76 @@ transformer_forward:
     call    rope_apply_avx2
 
     ; --- 3e. Store K, V at contiguous cache[l, kv_h, pos, head_dim] ---
-    ; layer_kv_base_bytes = l * max_seq * kv_dim * 4
+    ; layer_kv_base = l * max_seq * kv_dim [* 4 if FP32]
     mov     rax, [rsp + 16]             ; l
     imul    rax, [rbx + CTX_MAX_SEQ]
     imul    rax, [rbx + CTX_KV_DIM]
+%if !(KV8 && FAST_Q8)
     shl     rax, 2
+%endif
     mov     [rsp + 120], rax
 
 %if FAST_Q8
-    ; Head-major contiguous KV layout: cache[l, kv_h, pos, head_dim]
+%if KV8
+    ; Head-major Q8 KV: int8 cache[l, kv_h, pos, head_dim] + fp32 scale[l, kv_h, pos]
+    mov     r14, [rbx + CTX_HEAD_DIM]   ; head_dim (int8 bytes per vector)
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14                    ; kv_head_data_stride
+    mov     rcx, [rsp + 0]              ; pos
+    imul    rcx, r14
+    add     rax, rcx                    ; data offset of this pos in head 0
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax                    ; dest K
+    mov     r8,  [rbx + CTX_BUF_V_CACHE]
+    add     r8,  rax                    ; dest V
+    ; scale offset = (l * n_kv_heads * max_seq + pos) * 4, then + kv_h * max_seq * 4
+    mov     rax, [rsp + 16]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    add     rax, [rsp + 0]
+    shl     rax, 2
+    mov     r11, [rbx + CTX_BUF_K_SCALES]
+    add     r11, rax
+    mov     r10, [rbx + CTX_BUF_V_SCALES]
+    add     r10, rax
+    mov     rsi, [rbx + CTX_BUF_K]      ; src K (fp32)
+    mov     r9,  [rbx + CTX_BUF_V]      ; src V (fp32)
+    mov     r12, [rbx + CTX_N_KV_HEADS]
+    mov     r13, [rbx + CTX_MAX_SEQ]
+    shl     r13, 2                      ; scale_head_stride
+.kv_head_lp:
+    push    rdi
+    push    r8
+    push    rsi
+    push    r9
+    push    r11
+    push    r10                         ; 6 pushes, 16B aligned
+    mov     rdi, [rsp + 24]             ; src K
+    mov     rsi, [rsp + 40]             ; dest K
+    mov     rdx, [rsp + 8]              ; scale K
+    mov     rcx, r14
+    call    quantize_vec_q8
+    mov     rdi, [rsp + 16]             ; src V
+    mov     rsi, [rsp + 32]             ; dest V
+    mov     rdx, [rsp]                  ; scale V
+    mov     rcx, r14
+    call    quantize_vec_q8
+    pop     r10
+    pop     r11
+    pop     r9
+    pop     rsi
+    pop     r8
+    pop     rdi
+    lea     rsi, [rsi + r14*4]          ; next fp32 K head
+    lea     r9,  [r9  + r14*4]
+    add     rdi, r15
+    add     r8,  r15
+    add     r11, r13
+    add     r10, r13
+    dec     r12
+    jnz     .kv_head_lp
+%else
+    ; Head-major contiguous FP32 KV layout: cache[l, kv_h, pos, head_dim]
     ; Eliminates 4KB L1D set aliasing & TLB thrashing across timesteps!
     mov     r14, [rbx + CTX_HEAD_DIM]
     shl     r14, 2                      ; head_bytes (512)
@@ -615,6 +714,7 @@ transformer_forward:
     add     rdx, r15
     dec     r12
     jnz     .kv_head_lp
+%endif
 
     ; --- 3f. Parallel GQA Attention over heads h = 0 .. n_heads - 1 ---
     mov     rdi, [rsp + 120]            ; layer_kv_base
@@ -849,6 +949,18 @@ gqa_attn_range:
     push    r13
     push    r14
     push    r15
+%if KV8
+    sub     rsp, 72                     ; 6 pushes(48) + 72 + ret(8) = 128 (16B aligned)
+    ; [rsp + 0]  = layer_kv_base (int8 bytes)
+    ; [rsp + 8]  = pos
+    ; [rsp + 16] = att_scale (f32)
+    ; [rsp + 20] = gqa_ratio (u32)
+    ; [rsp + 24] = h1
+    ; [rsp + 32] = kv_head_stride (max_seq * head_dim) int8
+    ; [rsp + 40] = scale_head_stride (max_seq * 4)
+    ; [rsp + 48] = layer_scale_base
+    ; [rsp + 56] = kv_h (u64)   ; must not overlap layer_scale_base
+%else
     sub     rsp, 40                     ; 6 pushes(48) + 40 + ret(8) = 96 (16B aligned)
     ; [rsp + 0]  = layer_kv_base
     ; [rsp + 8]  = pos
@@ -856,6 +968,7 @@ gqa_attn_range:
     ; [rsp + 20] = gqa_ratio (u32)
     ; [rsp + 24] = h1
     ; [rsp + 32] = kv_head_stride (max_seq * head_dim * 4)
+%endif
 
     mov     [rsp + 0], rdi
     mov     [rsp + 8], rsi
@@ -865,11 +978,28 @@ gqa_attn_range:
     mov     [rsp + 24], r8              ; h1
 
     lea     rbx, [rel g_ctx]
+%if KV8
+    mov     rbp, [rbx + CTX_HEAD_DIM]   ; int8 step per timestep
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, rbp
+    mov     [rsp + 32], rax             ; kv_head_stride
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    mov     [rsp + 40], rax             ; scale_head_stride
+    ; layer_scale_base = (layer_kv_base / kv_dim) * n_kv_heads * 4
+    mov     rax, [rsp + 0]
+    xor     edx, edx
+    div     qword [rbx + CTX_KV_DIM]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    shl     rax, 2
+    mov     [rsp + 48], rax
+%else
     mov     rbp, [rbx + CTX_HEAD_DIM]
     shl     rbp, 2                      ; rbp = head_bytes (step per t = 512B contiguous!)
     mov     rax, [rbx + CTX_MAX_SEQ]
     imul    rax, rbp
     mov     [rsp + 32], rax             ; kv_head_stride
+%endif
 
     mov     r12, rcx                    ; h = h0
 .h_lp:
@@ -880,15 +1010,36 @@ gqa_attn_range:
     mov     eax, r12d
     xor     edx, edx
     div     dword [rsp + 20]
+%if KV8
+    mov     [rsp + 56], rax
+%endif
     imul    rax, [rsp + 32]
     add     rax, [rsp + 0]
     mov     r13, rax
 
+%if KV8
+    ; r8 = K scales for this head, r9 = V scales
+    mov     rax, [rsp + 56]
+    imul    rax, [rsp + 40]
+    add     rax, [rsp + 48]
+    mov     r8, [rbx + CTX_BUF_K_SCALES]
+    add     r8, rax
+    mov     r9, [rbx + CTX_BUF_V_SCALES]
+    add     r9, rax
+
+    ; q_head = buf_q + h * head_dim * 4  (Q stays fp32)
+    mov     rax, r12
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    mov     r14, [rbx + CTX_BUF_Q]
+    add     r14, rax
+%else
     ; q_head = buf_q + h * head_bytes
     mov     rax, r12
     imul    rax, rbp
     mov     r14, [rbx + CTX_BUF_Q]
     add     r14, rax
+%endif
 
     ; Private score buffer scr_h = buf_att_scr + h * max_seq * 4
     mov     r11, r12
@@ -896,7 +1047,7 @@ gqa_attn_range:
     shl     r11, 2
     add     r11, [rbx + CTX_BUF_ATT_SCR]
 
-    ; Scores[0..pos]: dot(q_head, k_cache[l, kv_h, t]) * att_scale
+    ; Scores[0..pos]: dot(q_head, k_cache[l, kv_h, t]) * att_scale [* k_scale]
     mov     r15, [rbx + CTX_BUF_K_CACHE]
     add     r15, r13
     xor     ecx, ecx
@@ -908,12 +1059,20 @@ gqa_attn_range:
     mov     rdi, r14
     mov     rsi, r15
     mov     rdx, [rbx + CTX_HEAD_DIM]
+%if KV8
+    call    dot_f32_i8_avx2
+    pop     r11
+    pop     rcx
+    vmulss  xmm0, xmm0, [r8 + rcx*4]    ; * k_scale
+    vmulss  xmm0, xmm0, [rsp + 16]      ; * att_scale
+%else
     call    dot_f32_avx2
     pop     r11
     pop     rcx
     vmulss  xmm0, xmm0, [rsp + 16]
+%endif
     vmovss  [r11 + rcx*4], xmm0
-    add     r15, rbp                    ; contiguous +512B!
+    add     r15, rbp
     inc     rcx
     jmp     .sc_lp
 
@@ -927,15 +1086,18 @@ gqa_attn_range:
     add     rsp, 8
     pop     r11
 
-    ; Zero att_head = buf_att_out + h * head_bytes
+    ; Zero att_head = buf_att_out + h * head_dim * 4
     mov     rax, r12
-    imul    rax, rbp
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
     mov     r14, [rbx + CTX_BUF_ATT_OUT]
     add     r14, rax
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    shl     rdx, 2
     vxorps  ymm0, ymm0, ymm0
     xor     eax, eax
 .z_lp:
-    cmp     rax, rbp
+    cmp     rax, rdx
     jae     .v_acc
     vmovups [r14 + rax], ymm0
     add     rax, 32
@@ -949,15 +1111,22 @@ gqa_attn_range:
     cmp     rcx, [rsp + 8]
     ja      .h_next
     vmovss  xmm0, [r11 + rcx*4]
+%if KV8
+    vmulss  xmm0, xmm0, [r9 + rcx*4]    ; alpha = prob * v_scale
+%endif
     push    rcx
     push    r11
     mov     rdi, r14
     mov     rsi, r15
     mov     rdx, [rbx + CTX_HEAD_DIM]
+%if KV8
+    call    saxpy_i8_f32_avx2
+%else
     call    saxpy_f32_avx2
+%endif
     pop     r11
     pop     rcx
-    add     r15, rbp                    ; contiguous +512B!
+    add     r15, rbp
     inc     rcx
     jmp     .v_lp
 
@@ -966,7 +1135,11 @@ gqa_attn_range:
     jmp     .h_lp
 
 .h_done:
+%if KV8
+    add     rsp, 72
+%else
     add     rsp, 40
+%endif
     pop     r15
     pop     r14
     pop     r13
@@ -974,6 +1147,7 @@ gqa_attn_range:
     pop     rbp
     pop     rbx
     ret
+
 %endif
 
 section .rodata
