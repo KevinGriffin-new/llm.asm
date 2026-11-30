@@ -95,7 +95,7 @@ kernel_main:
     mov     byte [rel opt_prompt_buf], 0
     mov     dword [rel opt_has_prompt], 0
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_ctx_len], 2048
+    mov     qword [rel opt_ctx_len], 4096
     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -106,7 +106,12 @@ kernel_main:
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
+    mov     qword [rel opt_topk], 0
+    mov     qword [rel opt_seed], 42
     mov     qword [rel opt_rng], 42
+    mov     dword [rel clear_pending], 0
+    mov     dword [rel stat_valid], 0
+    mov     byte [rel opt_system_buf], 0
 
     ; Copy & parse Multiboot cmdline if present (flags bit 2 = 0x04)
     mov     eax, [r12 + MBI_FLAGS]
@@ -293,13 +298,35 @@ kernel_main:
     test    eax, eax
     jnz     .do_reboot
 
-    ; /clear, /new, /reset — reset multi-turn KV-cache history
+    ; Cancel a pending /clear unless this line is exactly /clear
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
     call    str_eq
     test    eax, eax
-    jnz     .do_clear
+    jnz     .chk_clear
+    cmp     dword [rel clear_pending], 0
+    je      .chk_new
+    mov     dword [rel clear_pending], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_clear_cancel]
+    call    write_cstr
+    jmp     .chk_new
 
+.chk_clear:
+    cmp     dword [rel clear_pending], 0
+    jne     .do_clear
+    mov     dword [rel clear_pending], 1
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_clear_confirm]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /new, /reset — reset multi-turn KV-cache history immediately
+.chk_new:
     mov     rdi, r12
     lea     rsi, [rel cmd_new]
     call    str_eq
@@ -327,6 +354,7 @@ kernel_main:
     jmp     .repl_loop
 
 .do_clear:
+    mov     dword [rel clear_pending], 0
     mov     qword [rel g_chat_pos], 0
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
@@ -380,11 +408,197 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .run_user_prompt
+    jz      .chk_greedy
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+.chk_greedy:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_greedy]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_stats
+    mov     dword [rel opt_temp], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_greedy_on]
+    call    write_cstr
+    jmp     .repl_loop
+
+.chk_stats:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_stats]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ctx
+    call    print_stats_cmd
+    jmp     .repl_loop
+
+.chk_ctx:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_ctx]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_pref
+    call    print_ctx_cmd
+    jmp     .repl_loop
+
+.chk_pref:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_temp]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_temp
+    mov     rdi, r12
+    lea     rsi, [rel cmd_top_p]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_topp
+    mov     rdi, r12
+    lea     rsi, [rel cmd_topp]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_topp
+    mov     rdi, r12
+    lea     rsi, [rel cmd_top_k]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_topk
+    mov     rdi, r12
+    lea     rsi, [rel cmd_topk]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_topk
+    mov     rdi, r12
+    lea     rsi, [rel cmd_seed]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_seed
+    mov     rdi, r12
+    lea     rsi, [rel cmd_system]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_system
+    mov     rdi, r12
+    lea     rsi, [rel cmd_max]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_max
+    mov     rdi, r12
+    lea     rsi, [rel cmd_max_tokens]
+    call    cmd_match
+    test    eax, eax
+    jnz     .do_max
+    jmp     .chk_unknown
+
+.do_temp:
+    cmp     byte [r8], 0
+    je      .show_temp
+    mov     rdi, r8
+    call    parse_f32
+    vmovss  [rel opt_temp], xmm0
+.show_temp:
+    call    print_samp_cmd
+    jmp     .repl_loop
+
+.do_topp:
+    cmp     byte [r8], 0
+    je      .show_temp
+    mov     rdi, r8
+    call    parse_f32
+    vmovss  [rel opt_topp], xmm0
+    jmp     .show_temp
+
+.do_topk:
+    cmp     byte [r8], 0
+    je      .show_temp
+    mov     rdi, r8
+    call    parse_u64
+    mov     [rel opt_topk], rax
+    jmp     .show_temp
+
+.do_seed:
+    cmp     byte [r8], 0
+    je      .show_temp
+    mov     rdi, r8
+    call    parse_u64
+    test    rax, rax
+    jnz     .st_seed_cmd
+    mov     rax, 1
+.st_seed_cmd:
+    mov     [rel opt_seed], rax
+    mov     [rel opt_rng], rax
+    jmp     .show_temp
+
+.do_max:
+    cmp     byte [r8], 0
+    je      .show_temp
+    mov     rdi, r8
+    call    parse_u64
+    test    rax, rax
+    jnz     .max_ok
+    mov     rax, 1
+.max_ok:
+    cmp     rax, MAX_GEN_TOKENS
+    jbe     .max_st
+    mov     rax, MAX_GEN_TOKENS
+.max_st:
+    mov     [rel opt_max_tok], rax
+    jmp     .show_temp
+
+.do_system:
+    cmp     byte [r8], 0
+    je      .show_sys
+    ; "/system clear" wipes the system prompt
+    mov     rdi, r8
+    lea     rsi, [rel cmd_sys_clear]
+    call    str_eq
+    test    eax, eax
+    jz      .sys_copy
+    mov     byte [rel opt_system_buf], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cleared]
+    call    write_cstr
+    jmp     .repl_loop
+.sys_copy:
+    lea     rdi, [rel opt_system_buf]
+    mov     rsi, r8
+    mov     ecx, LINE_BUF_SIZE - 1
+.sys_cp:
+    mov     al, [rsi]
+    mov     [rdi], al
+    test    al, al
+    jz      .sys_done
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .sys_cp
+    mov     byte [rdi], 0
+.sys_done:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_set]
+    call    write_cstr
+    jmp     .repl_loop
+.show_sys:
+    call    print_system_cmd
+    jmp     .repl_loop
+
+.chk_unknown:
+    cmp     byte [r12], '/'
+    jne     .run_user_prompt
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_unknown]
     call    write_cstr
     jmp     .repl_loop
 
@@ -453,12 +667,21 @@ run_inference:
 
     mov     [rel cur_show_ttft], esi
     lea     rbp, [rel g_ctx]
+    mov     rax, [rel opt_seed]
+    mov     [rel opt_rng], rax          ; deterministic per /seed for each reply
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
     mov     rsi, [rbp + CTX_BUF_PROMPT]
     mov     rdx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
+    xor     r9, r9
+    cmp     qword [rel g_chat_pos], 0
+    jne     .tok_go
+    cmp     byte [rel opt_system_buf], 0
+    je      .tok_go
+    lea     r9, [rel opt_system_buf]
+.tok_go:
     call    tok_build_chat_prompt
     mov     r12, rax                    ; r12 = n_prompt
     test    r12, r12
@@ -563,7 +786,7 @@ run_inference:
     cmp     r15, rbx
     jae     .decode_done_unfed
     cmp     r13, [rbp + CTX_MAX_SEQ]
-    jae     .decode_done
+    jae     .decode_ctx_full
 
     mov     rdi, r14
     mov     rsi, r13
@@ -577,6 +800,13 @@ run_inference:
 
 .decode_done_unfed:
     mov     dword [rsp], 1              ; r14 was emitted on max_tok hit, not yet forwarded
+    jmp     .decode_done
+.decode_ctx_full:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_gen_ctx_full]
+    call    write_cstr
 .decode_done:
     call    timer_ns
     mov     [rel tm_decode_end], rax
@@ -637,6 +867,10 @@ run_inference:
 
     ; --- PERFORMANCE SUMMARY (green on VGA) ---
 .print_stats:
+    mov     [rel stat_n_prompt], r12
+    mov     [rel stat_n_gen], r15
+    mov     [rel stat_ctx_used], r13
+    mov     dword [rel stat_valid], 1
     mov     dil, VGA_ATTR_GREEN
     call    vga_set_color
 
@@ -785,6 +1019,7 @@ pick_next_token:
     mov     rdx, [rax + CTX_VOCAB_SIZE]
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
+    mov     r9, [rel opt_topk]
     jmp     sample_top_p
 
 ; ----------------------------------------------------------------------------
@@ -818,6 +1053,230 @@ write_tok_csv:
     call    write_cstr
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+
+; ----------------------------------------------------------------------------
+; int cmd_match(const char *line in rdi, const char *cmd in rsi)
+; Returns eax=1 if line is cmd or cmd followed by space/tab; r8 = args (or "").
+; ----------------------------------------------------------------------------
+cmd_match:
+    push    rdi
+    push    rsi
+.lp:
+    movzx   eax, byte [rsi]
+    test    al, al
+    jz      .endcmd
+    cmp     [rdi], al
+    jne     .no
+    inc     rdi
+    inc     rsi
+    jmp     .lp
+.endcmd:
+    mov     al, [rdi]
+    test    al, al
+    jz      .yes
+    cmp     al, ' '
+    je      .skip
+    cmp     al, 9
+    je      .skip
+.no:
+    xor     eax, eax
+    pop     rsi
+    pop     rdi
+    ret
+.skip:
+    inc     rdi
+    mov     al, [rdi]
+    cmp     al, ' '
+    je      .skip
+    cmp     al, 9
+    je      .skip
+.yes:
+    mov     r8, rdi
+    mov     eax, 1
+    pop     rsi
+    pop     rdi
+    ret
+
+; write xmm0 (f32) as 2 decimal places on fd=1
+write_f32_2dp:
+    vcvtss2sd xmm0, xmm0, xmm0
+    mov     edi, 1
+    jmp     write_f64_2dp
+
+print_samp_cmd:
+    push    rbx
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_samp]
+    call    write_cstr
+    vmovss  xmm0, [rel opt_temp]
+    call    write_f32_2dp
+    vmovss  xmm0, [rel opt_temp]
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    ja      .not_g
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_greedy]
+    call    write_cstr
+.not_g:
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_topp]
+    call    write_cstr
+    vmovss  xmm0, [rel opt_topp]
+    call    write_f32_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_topk]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_topk]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_max]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_max_tok]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_seed]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_seed]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
+print_ctx_cmd:
+    push    rbx
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_cmd]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_chat_pos]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
+    mov     rsi, [rax + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_kv]
+    call    write_cstr
+    mov     edi, 1
+%if KV8
+    lea     rsi, [rel msg_kv_q8]
+%else
+    lea     rsi, [rel msg_kv_f32]
+%endif
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
+print_system_cmd:
+    push    rbx
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    cmp     byte [rel opt_system_buf], 0
+    jne     .has
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_empty]
+    call    write_cstr
+    pop     rbx
+    ret
+.has:
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cur]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel opt_system_buf]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
+print_stats_cmd:
+    push    rbx
+    call    print_ctx_cmd
+    call    print_samp_cmd
+    call    print_system_cmd
+    cmp     dword [rel stat_valid], 0
+    jne     .have
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_none]
+    call    write_cstr
+    pop     rbx
+    ret
+.have:
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_last]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel stat_n_prompt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_pf]
+    call    write_cstr
+    ; prefill tok/s
+    mov     rax, [rel tm_prefill_end]
+    sub     rax, [rel tm_prefill_start]
+    test    rax, rax
+    jnz     .pf_nz
+    mov     rax, 1
+.pf_nz:
+    vcvtsi2sd xmm1, xmm1, rax
+    vcvtsi2sd xmm0, xmm0, qword [rel stat_n_prompt]
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_dec]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel stat_n_gen]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_d2]
+    call    write_cstr
+    mov     rax, [rel tm_decode_end]
+    sub     rax, [rel tm_decode_start]
+    test    rax, rax
+    jnz     .dc_nz
+    mov     rax, 1
+.dc_nz:
+    vcvtsi2sd xmm1, xmm1, rax
+    mov     rax, [rel stat_n_gen]
+    cmp     rax, 1
+    jbe     .dc_cnt
+    dec     rax
+.dc_cnt:
+    vcvtsi2sd xmm0, xmm0, rax
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_tps_end]
+    call    write_cstr
     pop     rbx
     ret
 
@@ -971,6 +1430,22 @@ print_boot_banner:
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_close_nl]
+    call    write_cstr
+
+    ; Cache line (does not change the Model: banner regex)
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_cache]
+    call    write_cstr
+    mov     dil, VGA_ATTR_WHITE
+    call    vga_set_color
+    mov     edi, 1
+%if KV8
+    lea     rsi, [rel ban_cache_q8]
+%else
+    lea     rsi, [rel ban_cache_f32]
+%endif
     call    write_cstr
 
     mov     dil, VGA_ATTR_CYAN
@@ -1380,6 +1855,7 @@ parse_cmdline:
     jnz     .st_seed
     mov     rax, 1
 .st_seed:
+    mov     [rel opt_seed], rax
     mov     [rel opt_rng], rax
     jmp     .tok_lp
 
@@ -1427,11 +1903,23 @@ ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
-                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat. Type a prompt, or:", 10
+                db "  /help                 this list", 10
+                db "  /temp [F]  /greedy    sampling temperature (0 = greedy, the default)", 10
+                db "  /top_p [F] /top_k [N] nucleus / top-k (top_k=0 disables)", 10
+                db "  /seed [N]  /max [N]   RNG seed, max new tokens per reply", 10
+                db "  /system [text|clear]  system prompt (applied after /clear)", 10
+                db "  /stats  /ctx          last speeds, tokens, context usage", 10
+                db "  /clear                reset the conversation (asks for confirmation)", 10
+                db "  /new  /reset          reset immediately, no confirmation", 10
+                db "  /think  /nothink      Qwen3 reasoning on or off", 10
+                db "  /bench                built-in speed test", 10
+                db "  /reboot  /halt        reset or power off", 10
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation.", 10
+                db "Up/Down arrows recall previous lines; Backspace edits the current one.", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
-msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_ctx_full:   db "[chat] context full, history reset (system prompt kept). /ctx for usage.", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
@@ -1468,6 +1956,48 @@ cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
 cmd_help:       db "/help", 0
+cmd_greedy:     db "/greedy", 0
+cmd_stats:      db "/stats", 0
+cmd_ctx:        db "/ctx", 0
+cmd_temp:       db "/temp", 0
+cmd_top_p:      db "/top_p", 0
+cmd_topp:       db "/topp", 0
+cmd_top_k:      db "/top_k", 0
+cmd_topk:       db "/topk", 0
+cmd_seed:       db "/seed", 0
+cmd_system:     db "/system", 0
+cmd_sys_clear:  db "clear", 0
+cmd_max:        db "/max", 0
+cmd_max_tokens: db "/max_tokens", 0
+
+ban_cache:      db "  Cache : ", 0
+ban_cache_q8:   db "Q8 KV (per-head scale)", 10, 0
+ban_cache_f32:  db "FP32 KV", 10, 0
+
+msg_clear_confirm: db "[chat] type /clear again to confirm, or anything else to cancel", 10, 0
+msg_clear_cancel:  db "[chat] clear cancelled", 10, 0
+msg_gen_ctx_full:  db 10, "[chat] stopped: context is full. /clear to start a new conversation.", 10, 0
+msg_greedy_on:     db "[samp] greedy (temp=0)", 10, 0
+msg_unknown:       db "[chat] unknown command, try /help", 10, 0
+msg_samp:          db "[samp] temp=", 0
+msg_samp_greedy:   db " (greedy)", 0
+msg_samp_topp:     db "  top_p=", 0
+msg_samp_topk:     db "  top_k=", 0
+msg_samp_max:      db "  max=", 0
+msg_samp_seed:     db "  seed=", 0
+msg_ctx_cmd:       db "[ctx] ", 0
+msg_ctx_kv:        db "  kv=", 0
+msg_kv_q8:         db "q8", 0
+msg_kv_f32:        db "f32", 0
+msg_sys_empty:     db "[system] (empty)  — /system <text> to set, /system clear to wipe", 10, 0
+msg_sys_cur:       db "[system] ", 0
+msg_sys_set:       db "[system] set (takes effect at the start of a conversation / after /clear)", 10, 0
+msg_sys_cleared:   db "[system] cleared", 10, 0
+msg_stats_none:    db "[stats] no replies yet", 10, 0
+msg_stats_last:    db "[stats] last prefill ", 0
+msg_stats_pf:      db " tok, ", 0
+msg_stats_dec:     db " tok/s; decode ", 0
+msg_stats_d2:      db " tok, ", 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0
@@ -1503,9 +2033,11 @@ g_chat_pos:       resq 1
 opt_max_tok:      resq 1
 opt_ctx_len:      resq 1
 opt_req_threads:  resq 1
+opt_seed:         resq 1
 opt_rng:          resq 1
 opt_temp:         resd 1
 opt_topp:         resd 1
+opt_topk:         resq 1
 opt_think:        resd 1
 opt_raw:          resd 1
 opt_single_turn:  resd 1
@@ -1513,6 +2045,12 @@ opt_shutdown:     resd 1
 opt_print_toks:   resd 1
 opt_has_prompt:   resd 1
 cur_show_ttft:    resd 1
+clear_pending:    resd 1
+stat_valid:       resd 1
+alignb 8
+stat_n_prompt:    resq 1
+stat_n_gen:       resq 1
+stat_ctx_used:    resq 1
 
 tm_boot_ready:    resq 1
 tm_prefill_start: resq 1
@@ -1529,3 +2067,4 @@ opt_prompt_buf:   resb CMDLINE_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
+opt_system_buf:   resb LINE_BUF_SIZE
