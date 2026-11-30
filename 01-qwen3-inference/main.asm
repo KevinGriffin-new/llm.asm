@@ -50,7 +50,7 @@ _start:
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
     mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
-    mov     qword [rel opt_ctx_len], 2048
+    mov     qword [rel opt_ctx_len], 4096
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
     mov     dword [rel opt_chat], 0
@@ -300,6 +300,7 @@ _start:
     mov     rdx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
+    xor     r9, r9
     call    tok_build_chat_prompt
     mov     r12, rax                    ; r12 = n_prompt
     jmp     .have_prompt
@@ -359,6 +360,7 @@ _start:
     mov     rdx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
+    xor     r9, r9
     call    tok_build_chat_prompt
     test    rax, rax
     jz      .chat_loop
@@ -491,6 +493,7 @@ _start:
     mov     rdx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
+    xor     r9, r9
     call    tok_build_chat_prompt
     test    rax, rax
     jz      .chat_loop
@@ -899,6 +902,7 @@ pick_next_token:
     mov     rdx, [rax + CTX_VOCAB_SIZE]
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
+    xor     r9, r9                      ; top_k disabled
     jmp     sample_top_p
 
 ; ----------------------------------------------------------------------------
@@ -996,7 +1000,7 @@ msg_usage:
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
     db "  -t <threads>         Thread count (default: auto)", 10
-    db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
+    db "  -c <ctx_len>         Max context / KV cache length (default: 4096)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
     db "  --raw                Do not wrap prompt in Qwen3 chat template", 10
