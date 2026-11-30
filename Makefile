@@ -49,6 +49,7 @@ AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DKV8=$(KV8) -I$(SHARED_DIR)/
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_KV8 := $(BUILD)/test_kv8
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -66,6 +67,11 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
+TEST_KV8_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_kv8.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -102,7 +108,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math test-kv8 check os os-check os-iso os-run train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -134,6 +140,15 @@ $(TARGET): $(P1_OBJS)
 
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
+
+$(BUILD)/test_kv8.o: $(P1_DIR)/test_kv8.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) $(KV8_STAMP) | $(BUILD)
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_KV8): $(TEST_KV8_OBJS)
+	$(LD) $(LDFLAGS) $(TEST_KV8_OBJS) -o $@
+
+test-kv8: $(TEST_KV8)
+	python3 scripts/test_kv8.py --bin $(TEST_KV8)
 
 check: $(TARGET)
 	ls -la $(TARGET)

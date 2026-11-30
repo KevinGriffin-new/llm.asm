@@ -39,6 +39,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends grub-common
           grub-file --is-x86-multiboot build/asm-llm-os.elf
           echo "multiboot header OK"
+      - name: Kernel unit tests (math, KV8)
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-numpy
+          python3 scripts/test_math.py
+          make test-kv8
 
   # Boot the bare-metal OS in QEMU with KVM and check the serial output.
   # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.
@@ -112,6 +117,12 @@ jobs:
           python3 scripts/test_qemu_boot.py banner --accel kvm \
             --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
             --log "build/ci-logs/banner-$SIZE.log"
+
+      - name: REPL command test (sampling / QoL, no generation)
+        run: |
+          python3 scripts/test_qemu_boot.py repl --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --log "build/ci-logs/repl-$SIZE.log"
 
       - name: Generation test (batch prompt, 8 tokens)
         run: |
