@@ -1,10 +1,10 @@
-# Phase 1: Qwen3-0.6B Inference in a 15 KB Pure x86-64 ELF
+# Phase 1: Qwen3-0.6B Inference in a 16 KB Pure x86-64 ELF
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **15,064 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 12,401 B, `.rodata` = 2,041 B, `.bss` = 27,408 B) or **14,360 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **16,312 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 13,597 B, `.rodata` = 2,105 B, `.bss` = 27,424 B) or **15,352 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
-- **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
+- **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling. The default `KV8=1` build stores K and V as per-head int8 plus an fp32 scale (~3.9× less KV memory than fp32, so the default context is 4096); `make ... KV8=0` keeps the old fp32 cache.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
 - **`FAST_Q8=1` INT8xINT8 AVX2 + F16C engine + zero-libc thread pool:** quantizes activations to Q8_0 once per matmul, runs a 1-row sequential 4-block (`128B`) `vpabsb`+`vpsignb`+`vpmaddubsw`+`vpmaddwd` kernel with monotonic next-row prefetch, auto-detects `.asmbin` v2 FP16 scales (`vcvtph2ps`) and legacy v1 FP32 scales, runs parallel GQA attention over a contiguous head-major KV-cache, and synchronizes workers via a hybrid spin-then-futex lock-free thread pool (`0%` idle CPU in `--chat`). **126.8 tok/s** peak decode (**20.7 tok/s** 1T) on AMD EPYC 7642, **+18% to +36% faster than `llama.cpp` CPU (`Q8_0`) across `1..40T`**, bit-exact across all thread counts.
 
@@ -59,23 +59,23 @@ python3 scripts/export_weights.py \
 
 Both formats are auto-detected at load time (`model_init`) by `HDR_VERSION` / `HDR_FLAGS` in both `FAST_Q8=1` and `FAST_Q8=0` builds.
 
-### 3. Build the 15 KB Pure x86-64 Binary
+### 3. Build the 16 KB Pure x86-64 Binary
 
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (15,064 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + Q8 KV-cache (16,312 B)
 make inference test-math FAST_Q8=1
 make check
 
-# Legacy reference path: exact Q8_0 x FP32 activations (14,360 B)
+# Legacy reference path: exact Q8_0 x FP32 activations (15,352 B)
 make inference test-math FAST_Q8=0
 ```
 
 Expected ELF inspection output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 15064 build/asm-llm
+-rwxr-xr-x 1 user user 16312 build/asm-llm
 build/asm-llm: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -128,8 +128,8 @@ There is no dynamic section in this file.
 | `-p <text>` | built-in | User prompt (UTF-8) |
 | `-n <int>` | `128` | Maximum generated tokens |
 | `-t <int>` | `auto` | Worker thread count (`clone()` + `futex()` pool). Defaults to `min(32, max(1, avail_cpus - 1))` via `sched_getaffinity` (leaving 1 headroom core on multi-core hosts), with adaptive spin-then-futex/`sched_yield` contention backoff (#9, #10, #38) |
-| `-c <int>` | `2048` | KV-cache context length |
-| `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/2048` |
+| `-c <int>` | `4096` | KV-cache context length (hard cap 32768) |
+| `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/4096` |
 | `--think` | off | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `--raw` | off | Skip Qwen3 chat template, encode prompt bytes directly |
 | `--tokens <csv>` | none | Feed comma-separated token IDs directly |

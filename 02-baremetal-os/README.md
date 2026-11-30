@@ -1,8 +1,8 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 25 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 30 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **25,404 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 18,151 B, `.rodata` = 2,900 B, `.bss` = 2.1 MiB `NOBITS`, zero dynamic dependencies), or **24,764 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
+- **30,396 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 21,448 B, `.rodata` = 4,564 B, `.bss` = 2.1 MiB `NOBITS`, zero dynamic dependencies), or **29,500 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
 - **74–94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales) or v1 (`649 MiB` FP32 scales) model bound zero-copy from physical RAM on 2 MiB huge pages.
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
 - **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores).
@@ -88,7 +88,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 25 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
+Packages the 30 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -137,7 +137,7 @@ qm start 250
 qm terminal 250
 ```
 
-*(Note: `--cpu host` is required so the VM exposes AVX2 + FMA, and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the 649 MiB model + 449 MiB KV-cache arena.)*
+*(Note: `--cpu host` is required so the VM exposes AVX2 + FMA, and `--balloon 0` ensures 2 GiB of contiguous guest RAM for the model and the KV-cache arena. With the default Q8 KV cache and `ctx=4096`, a 2 GiB guest running the 614 MiB 0.6B v2 model reports a 233 MiB arena.)*
 
 ---
 
@@ -145,13 +145,19 @@ qm terminal 250
 
 ### Interactive Console (`asm-llm>`)
 
-By default, the bare-metal console runs in **multi-turn chat mode with persistent KV-cache**: each new user turn prefills only the new Qwen3 chat tokens starting at `g_chat_pos` without recomputing earlier turns, closes every assistant turn in the KV-cache with `<|im_end|>\n`, and displays live context usage (`ctx=X/2048`) in the decode stats line. When the KV-cache approaches `max_seq` (`pos + n_prompt + 64 >= max_seq`), it prints `[chat] context full, resetting KV-cache` and resets cleanly. If booted with `prompt="..."` and `shutdown=0`, the initial batch turn stays in the KV-cache so you can continue the same conversation in the REPL.
+By default, the bare-metal console runs in **multi-turn chat mode with persistent KV-cache**: each new user turn prefills only the new Qwen3 chat tokens starting at `g_chat_pos` without recomputing earlier turns, closes every assistant turn in the KV-cache with `<|im_end|>\n`, and displays live context usage (`ctx=X/4096`) in the decode stats line. When the KV-cache approaches `max_seq` (`pos + n_prompt + 64 >= max_seq`), it prints `[chat] context full, history reset (system prompt kept). /ctx for usage.` and resets cleanly. A generation that hits the limit stops and asks for `/clear`. If booted with `prompt="..."` and `shutdown=0`, the initial batch turn stays in the KV-cache so you can continue the same conversation in the REPL.
 
-Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command:
+Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command. Up/Down recalls previous lines.
 
 | Command | Action |
 |---|---|
-| `/clear`, `/new`, `/reset` | Clear conversation history (`g_chat_pos = 0`, prints `ctx=0/2048`) |
+| `/temp [F]`, `/greedy` | Sampling temperature (`0` = greedy, the default). `/greedy` is `/temp 0`. |
+| `/top_p [F]`, `/top_k [N]` | Nucleus and top-k (`top_k=0` disables). Default `top_p=0.95`. |
+| `/seed [N]`, `/max [N]` | PRNG seed (default 42) and max new tokens per reply (default 128). The same `/seed` restarts the RNG at the beginning of each reply. |
+| `/system [text\|clear]` | System prompt, applied at the start of a conversation and after `/clear`. |
+| `/stats`, `/ctx` | Last prefill/decode speeds, sampling settings, and context usage (`ctx=X/4096`, `kv=q8` by default). |
+| `/clear` | Reset conversation history after a confirmation prompt (`ctx=0/4096`). |
+| `/new`, `/reset` | Same reset immediately, no confirmation. |
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
@@ -168,7 +174,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 |---|---:|---|
 | `prompt="..."` | *(none)* | Run a batch prompt immediately after boot (preserved in KV-cache if `shutdown=0`) |
 | `max_tokens=N` | `128` | Maximum tokens to generate per prompt |
-| `ctx=N` | `2048` | KV-cache context length |
+| `ctx=N` | `4096` | KV-cache context length (may exceed the `.asmbin` header, hard cap 32768) |
 | `threads=N` | `0` | Limit active SMP cores (`0` = all online cores) |
 | `think=0\|1` | `0` | Enable or disable Qwen3 reasoning mode |
 | `raw=0\|1` | `0` | Skip Qwen3 chat template |
@@ -183,10 +189,10 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 ## Architecture Overview
 
-Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/tokenizer.asm`, and `shared/transformer.asm` with `-DBARE_METAL -DFAST_Q8=$(FAST_Q8)` and pairs them with 4,167 lines of bare-metal OS code:
+Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/tokenizer.asm`, and `shared/transformer.asm` with `-DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DKV8=$(KV8)` and pairs them with 5,201 lines of bare-metal OS code:
 
 - **Boot & Long Mode (`boot.asm`, `linker.ld`):** verifies Multiboot 1 magic (`0x2BADB002`), zeroes `.bss`, builds 4-level 2 MiB huge-page identity tables covering `0..4 GiB` (with `0xFE000000..0xFFFFFFFF` marked Strong Uncacheable for Local APIC MMIO), enters 64-bit Long Mode, installs a 32-entry exception IDT, verifies `XSAVE + AVX + AVX2 + FMA + F16C` via CPUID, and initializes `CR0`/`CR4`/`XCR0=7`/`MXCSR`.
-- **Zero-Copy Weights & Physical Arena (`runtime.asm`):** binds the `.asmbin` (v2 FP16 scales or v1 FP32 scales) Multiboot module directly at its physical address (validating `"ASML"` magic) and carves the 449 MiB KV-cache + scratch arena from the largest usable Multiboot memory-map region, zeroing it with AVX2.
+- **Zero-Copy Weights & Physical Arena (`runtime.asm`):** binds the `.asmbin` (v2 FP16 scales or v1 FP32 scales) Multiboot module directly at its physical address (validating `"ASML"` magic) and carves the KV-cache + scratch arena from the largest usable Multiboot memory-map region, zeroing it with AVX2. The default `KV8=1` build stores K/V as per-head int8 plus an fp32 scale (about 3.9× less KV memory than fp32, default `ctx=4096`); `KV8=0` keeps the fp32 cache. Under QEMU with 2 GiB RAM and the 614 MiB 0.6B v2 model the arena is 233 MiB.
 - **Bare-Metal SMP (`smp.asm`):** parses ACPI RSDP -> RSDT/XSDT -> MADT (`"APIC"`) with a Local APIC broadcast fallback, installs a position-independent 16->32->64-bit trampoline at `0x8000`, wakes all AP cores via Local APIC `INIT-SIPI-SIPI`, enables AVX2/FMA/MXCSR identically on every core, and dispatches both `matmul_q8_0` and `gqa_attn_range` (`FAST_Q8=1`) with a lock-free cache-line-isolated spin-barrier.
 - **Hardware Drivers (`drivers.asm`):**
   - **COM1 Serial (`0x3F8`, 115200 8N1):** raw UTF-8 TX and RX.
