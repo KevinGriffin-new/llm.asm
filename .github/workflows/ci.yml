@@ -138,6 +138,13 @@ jobs:
             $REPLY_CHECK --max-tokens 8 --min-decode-toks 1.0 \
             --log "build/ci-logs/gen-$SIZE-$QUANT.log"
 
+      - name: Sampling / QoL command test (no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py samp --accel kvm \
+            --model "$MODEL" --ram "$RAM" \
+            --log "build/ci-logs/samp-$SIZE.log"
+
       - name: Build the GRUB ISO and boot it
         if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
         run: |

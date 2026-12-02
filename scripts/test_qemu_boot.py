@@ -7,6 +7,7 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
              the generated text and the prefill/decode stats lines.
   single   : check that the one-session help omits session commands.
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
+  samp     : check the sampling / system prompt / QoL commands (no generation).
 
 Boots either -kernel/-initrd (default) or a GRUB ISO (--iso). Uses KVM when
 available (--accel kvm, -cpu host) or TCG (--accel tcg, -cpu max; very slow).
@@ -222,9 +223,42 @@ def run_session_test(cmd, timeout, single=False):
     return ref_buf + buf, time.time() - t0, rc
 
 
+SAMP_STEPS = [
+    ("/help", [b"/temp", b"/greedy", b"/top_p", b"/top_k", b"/seed", b"/max",
+               b"/system", b"/stats", b"/ctx"], "help lists the sampling commands"),
+    ("/temp", [b"[samp] temp=0.00 (greedy)"], "/temp with no argument shows the greedy default"),
+    ("/temp 0.80", [b"[samp] temp=0.80"], "/temp 0.80 is acknowledged"),
+    ("/greedy", [b"temp=0.00 (greedy)"], "/greedy turns temperature off"),
+    ("/top_p 0.90", [b"top_p=0.90"], "/top_p 0.90 is acknowledged"),
+    ("/top_k 40", [b"top_k=40"], "/top_k 40 is acknowledged"),
+    ("/seed 7", [b"seed=7"], "/seed 7 is acknowledged"),
+    ("/max 32", [b"max=32"], "/max 32 is acknowledged"),
+    ("/system You are concise.", [b"[system] set"], "/system sets a prompt"),
+    ("/system", [b"[system] You are concise."], "/system with no argument prints it"),
+    ("/ctx", [b"[ctx] 0/", b" tokens"], "/ctx shows context usage"),
+    ("/stats", [b"[ctx] ", b"[samp] ", b"[system] ", b"[stats] no replies yet"], "/stats prints a status block"),
+    ("/clear", [b"type /clear again"], "/clear asks for confirmation"),
+    ("/stats", [b"clear cancelled"], "another command cancels the pending /clear"),
+    ("/clear", [b"type /clear again"], "/clear asks again"),
+    ("/clear", [b"history cleared"], "a second /clear resets the conversation"),
+    ("/nope", [b"unknown command"], "an unknown /command is reported, not sent to the model"),
+]
+
+
+def run_samp_test(cmd, timeout):
+    t0 = time.time()
+    buf, outputs, rc = run_repl(cmd, timeout, [line for line, _, _ in SAMP_STEPS])
+    for (line, needles, desc), out in zip(SAMP_STEPS, outputs):
+        missing = [n for n in needles if n not in out]
+        if missing:
+            raise AssertionError(f"{desc}: missing {missing!r} after {line!r} in {out!r}")
+        print(f"[test] PASS: {desc}")
+    return buf, time.time() - t0, rc
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions"])
+    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
@@ -256,6 +290,14 @@ def main():
 
     cmd = build_cmd(a)
     print("CMD:", " ".join(cmd), flush=True)
+    if a.mode == "samp":
+        buf, elapsed, rc = run_samp_test(cmd, timeout)
+        if a.log:
+            with open(a.log, "wb") as f:
+                f.write(buf)
+        print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
+        print("[test] RESULT: OK")
+        return 0
     if a.mode in ("single", "sessions"):
         buf, elapsed, rc = run_session_test(cmd, timeout, single=a.mode == "single")
         if a.log:
