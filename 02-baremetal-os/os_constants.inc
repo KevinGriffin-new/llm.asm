@@ -112,3 +112,4 @@
 %define AP_STACK_SIZE       32768           ; 32 KiB per AP core (64 * 32K = 2 MiB in .bss)
 %define CMDLINE_BUF_SIZE    1024
 %define LINE_BUF_SIZE       1024
+%define HIST_MAX            8

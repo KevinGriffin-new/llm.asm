@@ -647,6 +647,8 @@ console_readline:
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    mov     dword [rel hist_view], -1
+    mov     byte [rel esc_state], 0
 
 .poll:
     call    serial_try_getc
@@ -680,6 +682,10 @@ console_readline:
     je      .got_bs
     cmp     eax, 127                    ; DEL (Backspace over serial)
     je      .got_bs
+    cmp     eax, 0x1B                   ; ESC (arrow keys / CSI)
+    je      .got_esc
+    cmp     byte [rel esc_state], 0
+    jne     .esc_follow
 
     ; Accept printable ASCII & UTF-8 bytes >= 0x20
     cmp     eax, 0x20
@@ -712,7 +718,9 @@ console_readline:
 .got_cr:
     mov     byte [rel last_was_cr], 1
 .enter:
+    mov     byte [rel esc_state], 0
     mov     byte [r12 + rbx], 0
+    call    hist_save_line
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
@@ -720,6 +728,68 @@ console_readline:
     pop     r12
     pop     rbx
     ret
+
+.got_esc:
+    mov     byte [rel esc_state], 1
+    jmp     .poll
+
+.esc_follow:
+    mov     dl, [rel esc_state]
+    cmp     dl, 1
+    jne     .esc_csi
+    cmp     eax, '['
+    je      .esc_brack
+    mov     byte [rel esc_state], 0
+    jmp     .poll
+.esc_brack:
+    mov     byte [rel esc_state], 2
+    jmp     .poll
+.esc_csi:
+    mov     byte [rel esc_state], 0
+    cmp     eax, 'A'
+    je      .hist_up
+    cmp     eax, 'B'
+    je      .hist_down
+    jmp     .poll
+
+.hist_up:
+    mov     eax, [rel hist_count]
+    test    eax, eax
+    jz      .poll
+    cmp     dword [rel hist_view], -1
+    jne     .up_move
+    ; first Up: save the in-progress draft
+    call    hist_save_draft
+    mov     eax, [rel hist_count]
+    dec     eax
+    mov     [rel hist_view], eax
+    jmp     .hist_show
+.up_move:
+    mov     eax, [rel hist_view]
+    test    eax, eax
+    jz      .poll                       ; already at oldest
+    dec     eax
+    mov     [rel hist_view], eax
+    jmp     .hist_show
+
+.hist_down:
+    cmp     dword [rel hist_view], -1
+    je      .poll
+    mov     eax, [rel hist_view]
+    inc     eax
+    mov     ecx, [rel hist_count]
+    cmp     eax, ecx
+    jb      .down_ok
+    mov     dword [rel hist_view], -1
+    call    hist_load_draft
+    jmp     .poll
+.down_ok:
+    mov     [rel hist_view], eax
+    ; fall through
+
+.hist_show:
+    call    hist_load_view
+    jmp     .poll
 
 .got_eof:
     mov     byte [r12 + rbx], 0
@@ -1108,6 +1178,118 @@ ps2_tbl_shift:
     db 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ', 0,   0,   0,   0,   0,   0
     times 64 db 0
 
+
+; ----------------------------------------------------------------------------
+; Line-history helpers for console_readline (r12=buf, ebx=len, r13=max)
+; ----------------------------------------------------------------------------
+hist_save_line:
+    test    ebx, ebx
+    jz      .ret
+    ; skip if identical to the most recent entry
+    mov     eax, [rel hist_count]
+    test    eax, eax
+    jz      .store
+    dec     eax
+    imul    eax, eax, LINE_BUF_SIZE
+    lea     rsi, [rel hist_buf]
+    add     rsi, rax
+    mov     rdi, r12
+.cmp:
+    mov     al, [rdi]
+    cmp     al, [rsi]
+    jne     .store
+    test    al, al
+    jz      .ret
+    inc     rdi
+    inc     rsi
+    jmp     .cmp
+.store:
+    mov     eax, [rel hist_count]
+    cmp     eax, HIST_MAX
+    jb      .append
+    ; drop oldest: memmove hist[1..] -> hist[0]
+    push    rbx
+    lea     rdi, [rel hist_buf]
+    lea     rsi, [rel hist_buf + LINE_BUF_SIZE]
+    mov     ecx, (HIST_MAX - 1) * LINE_BUF_SIZE
+    rep     movsb
+    pop     rbx
+    mov     eax, HIST_MAX - 1
+.append:
+    imul    edx, eax, LINE_BUF_SIZE
+    inc     eax
+    mov     [rel hist_count], eax
+    lea     rdi, [rel hist_buf]
+    add     rdi, rdx
+    mov     rsi, r12
+.cp:
+    mov     al, [rsi]
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    test    al, al
+    jnz     .cp
+.ret:
+    ret
+
+hist_save_draft:
+    lea     rdi, [rel hist_draft]
+    mov     rsi, r12
+    mov     ecx, ebx
+    inc     ecx
+    rep     movsb
+    ret
+
+hist_load_draft:
+    lea     rsi, [rel hist_draft]
+    jmp     hist_replace_line
+
+hist_load_view:
+    mov     eax, [rel hist_view]
+    imul    eax, eax, LINE_BUF_SIZE
+    lea     rsi, [rel hist_buf]
+    add     rsi, rax
+    ; fall through
+
+; rsi = NUL-terminated source; replace the visible line in r12 and on the console
+hist_replace_line:
+    push    rsi
+    ; erase current characters
+.erase:
+    test    ebx, ebx
+    jz      .put
+    dec     ebx
+    mov     al, 8
+    call    serial_putc
+    mov     al, ' '
+    call    serial_putc
+    mov     al, 8
+    call    serial_putc
+    mov     dil, 8
+    call    vga_putc_utf8
+    jmp     .erase
+.put:
+    call    vga_update_cursor
+    pop     rsi
+    xor     ebx, ebx
+.cp:
+    mov     al, [rsi]
+    test    al, al
+    jz      .done
+    cmp     rbx, r13
+    jae     .done
+    mov     [r12 + rbx], al
+    inc     rbx
+    movzx   edi, al
+    push    rsi
+    call    console_putc
+    pop     rsi
+    inc     rsi
+    jmp     .cp
+.done:
+    mov     byte [r12 + rbx], 0
+    ret
+
 ; ============================================================================
 ; Driver State (.bss)
 ; ============================================================================
@@ -1124,3 +1306,10 @@ vga_attr:       resb 1
 vga_wrap_buf:   resb VGA_COLS
 ps2_shift:      resb 1
 last_was_cr:    resb 1
+esc_state:      resb 1
+alignb 4
+hist_count:     resd 1
+hist_view:      resd 1
+alignb 8
+hist_buf:       resb HIST_MAX * LINE_BUF_SIZE
+hist_draft:     resb LINE_BUF_SIZE
