@@ -1014,6 +1014,7 @@ pick_next_token:
     mov     rdx, [rax + CTX_VOCAB_SIZE]
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
+    xor     r9, r9                      ; top_k disabled
     jmp     sample_top_p
 
 ; ----------------------------------------------------------------------------
