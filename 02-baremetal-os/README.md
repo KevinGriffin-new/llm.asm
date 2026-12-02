@@ -160,20 +160,26 @@ When built with `CHAT_SESSIONS > 1`, the console supports up to that many switch
 
 **Paged KV-cache.** The KV-cache is split into blocks of 32 token positions (about 7 MiB each for Qwen3-0.6B). Each session maps logical blocks to physical blocks through its own block table, and all sessions draw from one shared pool. Blocks are mapped on demand as a conversation grows, returned to the pool by `/clear`, `/bench`, a context-full reset, or a `ctx_shift` that drops old turns, and zeroed before another session reuses them. `ctx=N` therefore sets the maximum length of a conversation, not memory reserved up front. If the pool runs out, generation stops with `[kv] out of KV-cache memory` and the session keeps its history; `/clear` a session to free its blocks. `/sessions` shows each session's position and mapped blocks, plus the pool size and free count.
 
-Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command:
+Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command (Up/Down recall previous lines; an unknown `/command` is reported, not sent to the model):
 
 `/sessions` and `/use N` are included only in builds with `CHAT_SESSIONS`
 greater than one. In single-session builds `/new` is an alias for `/clear`.
 
 | Command | Action |
 |---|---|
-| `/clear`, `/reset` | Clear the current session's conversation history and return its KV blocks to the pool |
+| `/clear` | Clear the current session's conversation history and return its KV blocks to the pool, after a confirmation (type `/clear` again; any other line cancels) |
+| `/reset` | Same as `/clear`, without the confirmation |
 | `/more` | Continue a reply that was cut at `max_tokens` (the cut leaves the assistant turn open; any other input closes it first). Prints a hint when a reply is cut; "nothing to continue" otherwise |
 | `/think` | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
-| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
+| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt (ignores `/system`) |
+| `/temp [F]`, `/greedy` | Sampling temperature (`0` = greedy, the default). `/greedy` is `/temp 0`. No argument prints the sampling settings. |
+| `/top_p [F]`, `/top_k [N]` | Nucleus and top-k sampling (`top_k=0` disables top-k) |
+| `/seed [N]`, `/max [N]` | RNG seed (default 42) and max new tokens per reply. Each reply restarts the RNG from `/seed`, so the same seed gives the same reply. |
+| `/system [text\|clear]` | System prompt, added when a conversation starts (empty history, e.g. after `/clear`). Qwen3 builds only. |
+| `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
