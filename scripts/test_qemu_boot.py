@@ -22,9 +22,9 @@ Exit status 0 = all assertions passed, 1 = assertion failed, 2 = usage/setup.
 import argparse
 import os
 import re
-import select
 import subprocess
 import sys
+import threading
 import time
 
 BANNER_RE = re.compile(
@@ -69,46 +69,79 @@ def build_cmd(a):
     return cmd
 
 
+class PipeReader:
+    """Collect a subprocess pipe on a background thread.
+
+    select() only accepts sockets on Windows, so the QEMU serial output is read
+    by a thread instead; the same code then runs on Linux and Windows.
+    """
+
+    def __init__(self, pipe, echo=False):
+        self.buf = bytearray()
+        self.eof = False
+        self._cond = threading.Condition()
+        self._fd = pipe.fileno()
+        self._echo = echo
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            try:
+                data = os.read(self._fd, 65536)
+            except OSError:
+                data = b""
+            if self._echo and data:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            with self._cond:
+                if data:
+                    self.buf.extend(data)
+                else:
+                    self.eof = True
+                self._cond.notify_all()
+            if not data:
+                return
+
+    def wait(self, pred, deadline):
+        """Wait until pred(buf) is true; False on EOF or at the deadline."""
+        with self._cond:
+            while not pred(self.buf):
+                left = deadline - time.time()
+                if self.eof or left <= 0:
+                    return False
+                self._cond.wait(min(left, 0.5))
+            return True
+
+    def size(self):
+        with self._cond:
+            return len(self.buf)
+
+    def data(self, start=0):
+        with self._cond:
+            return bytes(self.buf[start:])
+
+    def join(self, timeout=5):
+        self._thread.join(timeout)
+
+
 def run_qemu(cmd, goal, timeout):
     """Run QEMU, return (output bytes, goal_seen, exit code, elapsed)."""
     t0 = time.time()
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, bufsize=0)
-    buf, seen = b"", False
-    end = t0 + timeout
-    while time.time() < end:
-        r, _, _ = select.select([p.stdout], [], [], 0.5)
-        if r:
-            d = os.read(p.stdout.fileno(), 65536)
-            if not d:
-                break
-            sys.stdout.buffer.write(d)
-            sys.stdout.buffer.flush()
-            buf += d
-            if goal.search(buf):
-                seen = True
-                break
-        elif p.poll() is not None:
-            break
+    reader = PipeReader(p.stdout, echo=True)
+    seen = reader.wait(lambda b: goal.search(b) is not None, t0 + timeout)
     if seen:  # drain briefly: gen mode prints the stats lines just before poweroff
-        drain_end = time.time() + 3
-        while time.time() < drain_end:
-            r, _, _ = select.select([p.stdout], [], [], 0.2)
-            if r:
-                d = os.read(p.stdout.fileno(), 65536)
-                if not d:
-                    break
-                sys.stdout.buffer.write(d)
-                buf += d
-            elif p.poll() is not None:
-                break
+        reader.wait(lambda b: False, time.time() + 3)
     if p.poll() is None:
         p.kill()
     try:
         p.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
-    return buf, seen, p.returncode, time.time() - t0
+    reader.join()
+    return reader.data(), seen, p.returncode, time.time() - t0
 
 
 GEN_TOKENS_RE = re.compile(rb"GEN_TOKENS:([0-9,]*)")
@@ -124,37 +157,44 @@ def run_repl(cmd, timeout, lines):
     """Boot the REPL, send each line, and return (serial log, per-line output, rc)."""
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, bufsize=0)
-    buf = bytearray()
+    reader = PipeReader(p.stdout)
 
     def wait_for(needle, start, deadline):
-        while needle not in buf[start:]:
-            left = deadline - time.time()
-            if left <= 0:
-                raise TimeoutError(
-                    f"timed out waiting for {needle!r}; serial tail={bytes(buf[-2000:])!r}"
-                )
-            ready, _, _ = select.select([p.stdout], [], [], min(left, 0.5))
-            if ready:
-                data = os.read(p.stdout.fileno(), 65536)
-                if not data:
-                    raise RuntimeError(
-                        f"QEMU exited early ({p.poll()}); serial tail={bytes(buf[-2000:])!r}"
-                    )
-                buf.extend(data)
+        if reader.wait(lambda b: needle in b[start:], deadline):
+            return
+        tail = reader.data()[-2000:]
+        if reader.eof:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            raise RuntimeError(f"QEMU exited early ({p.poll()}); serial tail={tail!r}")
+        raise TimeoutError(f"timed out waiting for {needle!r}; serial tail={tail!r}")
+
+    def send(data):
+        # QEMU's stdio chardev on Windows drops bytes that arrive faster than the
+        # guest UART takes them, so type the line one byte at a time there.
+        if sys.platform != "win32":
+            p.stdin.write(data)
+            p.stdin.flush()
+            return
+        for i in range(len(data)):
+            p.stdin.write(data[i:i + 1])
+            p.stdin.flush()
+            time.sleep(0.005)
 
     try:
         wait_for(b"asm-llm> ", 0, time.time() + timeout)
         outputs = []
         for line in lines:
-            start = len(buf)
-            p.stdin.write(line.encode() + b"\n")
-            p.stdin.flush()
+            start = reader.size()
+            send(line.encode() + b"\n")
             wait_for(b"asm-llm> ", start, time.time() + timeout)
-            outputs.append(bytes(buf[start:]))
-        p.stdin.write(b"/quit\n")
-        p.stdin.flush()
+            outputs.append(reader.data(start))
+        send(b"/quit\n")
         p.wait(timeout=20)
-        return bytes(buf), outputs, p.returncode
+        reader.join()
+        return reader.data(), outputs, p.returncode
     finally:
         if p.poll() is None:
             p.terminate()
