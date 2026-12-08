@@ -1297,24 +1297,26 @@ argmax_f32:
 
 ; ----------------------------------------------------------------------------
 ; uint64 sample_top_p(float *logits, float *probs, uint64 vocab,
-;                     float temp, float topp, uint64 *rng_state)
-; rdi = logits, rsi = probs, rdx = vocab, xmm0 = temp, xmm1 = topp, rcx = &rng
-; Scales logits by 1/temp into probs, runs softmax_avx2, applies temperature
-; + optional top-p (threshold via cumulative scan over high-prob tokens / full
-; sampling with xorshift64*). Returns sampled token ID.
+;                     float temp, float topp, uint64 *rng_state, uint64 top_k)
+; rdi = logits, rsi = probs, rdx = vocab, xmm0 = temp, xmm1 = topp, rcx = &rng,
+; r9 = top_k (0 or >= vocab disables top-k)
+; Scales logits by 1/temp into probs, runs softmax_avx2, optionally keeps the
+; top-k tokens, then applies optional top-p and samples with xorshift64*.
+; Returns sampled token ID.
 ; ----------------------------------------------------------------------------
 sample_top_p:
     push    rbx
     push    r12
     push    r13
     push    r14
-    sub     rsp, 24
+    sub     rsp, 40                     ; 4 pushes(32)+40+ret(8)=80, 16B aligned
 
     mov     r12, rdi                    ; logits
     mov     r13, rsi                    ; probs
     mov     r14, rdx                    ; vocab
     mov     rbx, rcx                    ; &rng_state
     vmovss  [rsp], xmm1                 ; save topp
+    mov     [rsp + 8], r9               ; save top_k
 
     ; Scale logits[i] / temp -> probs[i]
     vmovss  xmm2, [rel f_one]
@@ -1358,6 +1360,81 @@ sample_top_p:
     mov     rsi, r14
     call    softmax_avx2
 
+    ; Optional top-k: keep tokens with p >= k-th largest (ties may keep a few extra)
+    mov     r9, [rsp + 8]
+    test    r9, r9
+    jz      .no_topk
+    cmp     r9, r14
+    jae     .no_topk
+    vmovss  xmm3, [r13]
+    mov     rcx, 1
+.tk_max:
+    cmp     rcx, r14
+    jae     .tk_bs
+    vmaxss  xmm3, xmm3, [r13 + rcx*4]
+    inc     rcx
+    jmp     .tk_max
+.tk_bs:
+    vxorps  xmm4, xmm4, xmm4            ; lo = 0
+    vmovss  [rsp + 16], xmm3            ; hi = max_p
+    mov     edx, 24
+.tk_iter:
+    vaddss  xmm5, xmm4, [rsp + 16]
+    vmulss  xmm5, xmm5, [rel f_half]
+    xor     ecx, ecx
+    xor     eax, eax                    ; count
+.tk_cnt:
+    cmp     rcx, r14
+    jae     .tk_dec
+    vucomiss xmm5, [r13 + rcx*4]
+    ja      .tk_cnt_n                   ; mid > p  => p < mid
+    inc     eax
+.tk_cnt_n:
+    inc     rcx
+    jmp     .tk_cnt
+.tk_dec:
+    cmp     rax, r9
+    jb      .tk_lower                   ; too few kept, mid is too high
+    vmovss  xmm4, xmm5                  ; lo = mid
+    jmp     .tk_next
+.tk_lower:
+    vmovss  [rsp + 16], xmm5            ; hi = mid
+.tk_next:
+    dec     edx
+    jnz     .tk_iter
+    ; zero p < lo, then renormalize
+    vxorps  xmm6, xmm6, xmm6            ; kept sum
+    xor     ecx, ecx
+.tk_zero:
+    cmp     rcx, r14
+    jae     .tk_norm
+    vmovss  xmm7, [r13 + rcx*4]
+    vucomiss xmm7, xmm4
+    jae     .tk_keep
+    vxorps  xmm7, xmm7, xmm7
+    vmovss  [r13 + rcx*4], xmm7
+    jmp     .tk_znext
+.tk_keep:
+    vaddss  xmm6, xmm6, xmm7
+.tk_znext:
+    inc     rcx
+    jmp     .tk_zero
+.tk_norm:
+    vucomiss xmm6, [rel f_tiny]
+    jbe     .no_topk
+    vmovss  xmm0, [rel f_one]
+    vdivss  xmm0, xmm0, xmm6            ; 1 / kept_sum
+    vmovss  xmm6, xmm0
+    xor     ecx, ecx
+.tk_div:
+    cmp     rcx, r14
+    jae     .no_topk
+    vmulss  xmm7, xmm6, [r13 + rcx*4]
+    vmovss  [r13 + rcx*4], xmm7
+    inc     rcx
+    jmp     .tk_div
+
+.no_topk:
     ; xorshift64* -> uniform u in [0, 1)
     mov     rax, [rbx]
     mov     rdx, rax
@@ -1447,7 +1524,7 @@ sample_top_p:
 .ret_end:
     lea     rax, [r14 - 1]
 .ret_rax:
-    add     rsp, 24
+    add     rsp, 40
     pop     r14
     pop     r13
     pop     r12
@@ -1467,6 +1544,7 @@ i_127x4:     times 4 dd 127
 %endif
 ; Float32 constants
 f_one:       dd 1.0
+f_half:      dd 0.5
 f_exp_hi:    dd 88.3762626647949
 f_exp_lo:    dd -87.3365447504000
 f_log2e:     dd 1.4426950408889634

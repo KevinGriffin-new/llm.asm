@@ -1643,6 +1643,7 @@ gpt_sample:
     mov     rdx, [rbx + TRN_VOCAB]      ; vocab
     vmovss  xmm1, [rsp + 20]            ; topp
     mov     rcx, [rsp + 8]              ; &sample_rng
+    xor     r9, r9                      ; top_k disabled
     call    sample_top_p
 
 .got_tok:
