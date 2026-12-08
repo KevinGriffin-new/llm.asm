@@ -5,6 +5,7 @@ QEMU boot smoke test for the asm-llm bare-metal OS (Phase 2), driven over serial
   banner   : boot, wait for the first `asm-llm> ` prompt, check the banner.
   gen      : boot with a batch prompt (prompt=... shutdown=1), check the banner,
              the generated text and the prefill/decode stats lines.
+  hist     : check Up/Down line history and escape sequences over serial.
   single   : check that the one-session help omits session commands.
   sessions : check independent KV histories (requires CHAT_SESSIONS >= 2 build).
   samp     : check the sampling, /system and /stats commands (no generation).
@@ -54,9 +55,9 @@ def build_cmd(a):
         if a.mode == "gen":
             raw = " raw=1" if a.raw else ""
             cmd += ["-append", f'prompt="{a.prompt}" max_tokens={a.max_tokens} think=0 shutdown=1{raw}']
-        elif a.mode in ("single", "sessions"):
+        elif a.mode in ("single", "sessions", "hist"):
             cmd += ["-append", f"max_tokens={a.max_tokens} print_tokens=1"]
-    if a.mode in ("single", "sessions"):
+    if a.mode in ("single", "sessions", "hist"):
         cmd += [
             "-display", "none", "-no-reboot", "-monitor", "none", "-serial", "stdio",
             "-device", "isa-debug-exit,iobase=0x501,iosize=0x02",
@@ -190,7 +191,10 @@ def run_repl(cmd, timeout, lines):
         outputs = []
         for line in lines:
             start = reader.size()
-            send(line.encode() + b"\n")
+            # A (text, terminator) pair sends the line with a chosen terminator,
+            # e.g. a bare CR; a plain string ends in LF.
+            text, term = line if isinstance(line, tuple) else (line, "\n")
+            send(text.encode() + term.encode())
             wait_for(b"asm-llm> ", start, time.time() + timeout)
             outputs.append(reader.data(start))
         send(b"/quit\n")
@@ -212,6 +216,85 @@ def gen_tokens(output, label):
     if m is None:
         raise AssertionError(f"{label}: no GEN_TOKENS line in {output!r}")
     return m.group(1).decode()
+
+
+UP, DOWN = "\x1b[A", "\x1b[B"
+CYR = "\u0416\u0436" * 4          # eight two-byte letters: 16 bytes, 8 cells
+BS_SEQ = b"\x08 \x08"             # what the console echoes to erase one cell
+TOKENS_RE = re.compile(rb"Prompt tokens: (\d+)")
+
+
+def run_hist_test(cmd, timeout):
+    """Up/Down history over serial (ANSI arrows), without generating.
+
+    Every line is a /tokens command, so each output carries a token count that
+    says which text actually ran.
+    """
+    t0 = time.time()
+    lines = [
+        "/tokens x, y, z",                   # 0: history = ["x, y, z"]
+        "/tokens a",                         # 1: reference count for "a"
+        "/tokens x, y, z",                   # 2: reference count for "x, y, z"
+        "/tokens a" + UP + DOWN,             # 3: Down past the newest entry restores the draft
+        UP,                                  # 4: newest entry ("/tokens a" from 3)
+        UP + UP,                             # 5: one older ("/tokens x, y, z")
+        UP + UP + DOWN,                      # 6: "a", then "x, y, z" (from 5) again
+        "/tokens a\x1b[1;5C",                # 7: CSI with parameters is consumed whole
+        "/tok\x1bens a",                     # 8: ESC + a plain byte: the byte is typed
+        "\x1bOA",                            # 9: SS3 Up (application cursor mode)
+        "/tokens " + CYR,                    # 10: reference count for the multi-byte line
+        UP + DOWN + "/tokens a",             # 11: erasing a recalled multi-byte line
+        "/tokens " + CYR + UP,               # 12: recall over a typed multi-byte line
+        ("/tokens x, y, z", "\r"),           # 13: submitted with a bare CR
+        (UP, "\n"),                          # 14: Up, then an LF-only Enter submits it
+        ("/tokens a", "\r"),                 # 15: bare CR again
+        (UP + "\x1bOB" + UP, "\n"),         # 16: same through ESC O A/B, then LF
+    ]
+    buf, outs, rc = run_repl(cmd, timeout, lines)
+
+    def count(i):
+        m = TOKENS_RE.search(outs[i])
+        if not m:
+            raise AssertionError(f"line {i} {lines[i]!r} did not run /tokens: {outs[i]!r}")
+        return int(m.group(1))
+
+    n_a, n_long = count(1), count(2)
+    n_cyr = count(10)
+    if n_cyr in (n_a, n_long):
+        raise AssertionError(f"the multi-byte line gives the same count ({n_cyr}) as another; the test cannot tell them apart")
+    if n_a == n_long:
+        raise AssertionError(f"'a' and 'x, y, z' give the same count ({n_a}); the test cannot tell them apart")
+    checks = [
+        (3, n_a, "Up then Down restores the line being typed (not stale bytes after it)"),
+        (4, n_a, "Up recalls the newest line"),
+        (5, n_long, "Up twice recalls the line before it"),
+        (6, n_long, "Down moves back to the newer line"),
+        (7, n_a, "an escape sequence with parameters adds nothing to the line"),
+        (8, n_a, "a byte after a lone ESC is typed, not swallowed"),
+        (9, n_a, "ESC O A is Up too"),
+        (11, n_a, "Up then Down over a multi-byte line, then typing, runs the typed line"),
+        (12, n_a, "Up over a typed multi-byte line recalls the newest line"),
+        (14, n_long, "Up after a bare-CR submit, then an LF Enter, runs the recalled line"),
+        (16, n_a, "ESC [ A / ESC O B after a bare-CR submit, then an LF Enter, runs the recalled line"),
+    ]
+    for i, want, desc in checks:
+        got = count(i)
+        if got != want:
+            raise AssertionError(f"{desc}: {lines[i]!r} gave {got} tokens, expected {want}; output {outs[i]!r}")
+        print(f"[test] PASS: {desc}")
+    # Recall erases one cell per displayed character, not one per UTF-8 byte:
+    # 8 cells of "/tokens " + 8 Cyrillic letters (24 bytes) is 16 erases, not 24.
+    for i, want in ((11, 16), (12, 16)):
+        got = outs[i].count(BS_SEQ)
+        if got != want:
+            raise AssertionError(f"line {i}: {got} cell erases for a multi-byte line, expected {want} "
+                                 f"(one per displayed character, not per byte): {outs[i]!r}")
+    print("[test] PASS: recall erases one cell per displayed character, not per UTF-8 byte")
+    if b"/tokens a," in outs[3]:
+        raise AssertionError(f"stale byte after the draft: {outs[3]!r}")
+    if b"1;5" in outs[7] or b"5C" in outs[7]:
+        raise AssertionError(f"escape parameters leaked into the line: {outs[7]!r}")
+    return buf, time.time() - t0, rc
 
 
 def run_session_test(cmd, timeout, single=False):
@@ -308,7 +391,7 @@ def run_samp_test(cmd, timeout):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp"])
+    ap.add_argument("mode", choices=["banner", "gen", "single", "sessions", "samp", "hist"])
     ap.add_argument("--kernel", default="build/asm-llm-os.elf")
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
@@ -370,6 +453,15 @@ def main():
             print("[test] PASS: one-session build omits session commands; /new clears")
         else:
             print("[test] PASS: session 1 output after /new + /use 1 matches a no-switch reference; /more is per-session")
+        print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
+        print("[test] RESULT: OK")
+        return 0
+
+    if a.mode == "hist":
+        buf, elapsed, rc = run_hist_test(cmd, timeout)
+        if a.log:
+            with open(a.log, "wb") as f:
+                f.write(buf)
         print(f"[test] elapsed={elapsed:.1f}s qemu_exit={rc}")
         print("[test] RESULT: OK")
         return 0

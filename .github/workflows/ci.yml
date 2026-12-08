@@ -173,6 +173,13 @@ jobs:
             --expect-quant "$EXPECT_QUANT" \
             --log "build/ci-logs/banner-$SIZE-$QUANT.log"
 
+      - name: Line history test (Up/Down over serial, no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py hist --accel kvm \
+            --model "$MODEL" --ram "$RAM" \
+            --log "build/ci-logs/hist-$SIZE.log"
+
       - name: Generation test (batch prompt, 8 tokens)
         run: |
           python3 scripts/test_qemu_boot.py gen --accel kvm \

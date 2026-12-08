@@ -160,7 +160,7 @@ When built with `CHAT_SESSIONS > 1`, the console supports up to that many switch
 
 **Paged KV-cache.** The KV-cache is split into blocks of 32 token positions (about 7 MiB each for Qwen3-0.6B). Each session maps logical blocks to physical blocks through its own block table, and all sessions draw from one shared pool. Blocks are mapped on demand as a conversation grows, returned to the pool by `/clear`, `/bench`, a context-full reset, or a `ctx_shift` that drops old turns, and zeroed before another session reuses them. `ctx=N` therefore sets the maximum length of a conversation, not memory reserved up front. If the pool runs out, generation stops with `[kv] out of KV-cache memory` and the session keeps its history; `/clear` a session to free its blocks. `/sessions` shows each session's position and mapped blocks, plus the pool size and free count.
 
-Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command:
+Both PS/2 keyboard (VGA) and COM1 serial (`115200 8N1`) are polled simultaneously. Type any message and press Enter, or use a built-in command. Up/Down recall the last 8 lines (PS/2 or USB keyboard arrows, and the ANSI arrow keys of a serial terminal); Down past the newest line brings back the one being typed:
 
 `/sessions` and `/use N` are included only in builds with `CHAT_SESSIONS`
 greater than one. In single-session builds `/new` is an alias for `/clear`.

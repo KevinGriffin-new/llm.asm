@@ -570,7 +570,7 @@ console_write_cstr:
 ; 3. PS/2 Keyboard Driver (0x60 / 0x64 polling, Scancode Set 1 -> ASCII)
 ; ============================================================================
 
-; int32 ps2_try_getc(void) -> eax = ASCII (0..127) or -1 if no key
+; int32 ps2_try_getc(void) -> eax = ASCII (0..127), KEY_UP / KEY_DOWN, or -1
 ps2_try_getc:
     in      al, PS2_STATUS
     cmp     al, 0xFF                    ; floating bus: no i8042 on the board
@@ -584,11 +584,27 @@ ps2_try_getc:
     in      al, PS2_DATA
 
 .decode:                                ; al = scancode set 1 byte (i8042 or usb2ps2)
-    ; Ignore 0xE0 / 0xE1 extended prefix
+    ; 0xE0 prefix: the next byte is an extended key. Up / Down arrows are
+    ; returned as KEY_UP / KEY_DOWN; the fake shifts some keyboards send around
+    ; them are dropped; other extended keys decode as before (keypad Enter, /).
     cmp     al, 0xE0
-    je      .none
+    je      .ext_on
     cmp     al, 0xE1
     je      .none
+    cmp     byte [rel ps2_ext], 0
+    je      .plain
+    mov     byte [rel ps2_ext], 0
+    cmp     al, 0x48                    ; E0 48: Up
+    je      .key_up
+    cmp     al, 0x50                    ; E0 50: Down
+    je      .key_down
+    mov     dl, al
+    and     dl, 0x7F
+    cmp     dl, 0x2A                    ; E0 2A / E0 AA: fake LShift
+    je      .none
+    cmp     dl, 0x36                    ; E0 36 / E0 B6: fake RShift
+    je      .none
+.plain:
 
     ; Track Left/Right Shift make & break
     cmp     al, 0x2A                    ; LShift make
@@ -617,6 +633,15 @@ ps2_try_getc:
     jz      .none
     ret
 
+.ext_on:
+    mov     byte [rel ps2_ext], 1
+    jmp     .none
+.key_up:
+    mov     eax, KEY_UP
+    ret
+.key_down:
+    mov     eax, KEY_DOWN
+    ret
 .shift_on:
     mov     byte [rel ps2_shift], 1
     jmp     .none
@@ -647,16 +672,66 @@ console_readline:
     mov     r12, rdi                    ; buf
     lea     r13, [rsi - 1]              ; max chars (leave room for NUL)
     xor     ebx, ebx                    ; len = 0
+    mov     dword [rel hist_view], -1   ; editing a new line, not a history entry
+    mov     byte [rel esc_state], 0
 
 .poll:
     call    serial_try_getc
     cmp     eax, -1
-    jne     .got_char
+    jne     .got_serial
     call    ps2_try_getc
     cmp     eax, -1
-    jne     .got_char
+    je      .idle
+    cmp     eax, KEY_UP
+    je      .hist_up
+    cmp     eax, KEY_DOWN
+    je      .hist_down
+    jmp     .got_char                   ; a lone PS/2 Esc (27) is dropped there
+.idle:
     pause
     jmp     .poll
+
+    ; Serial arrow keys: ESC [ A / ESC [ B (or ESC O A / ESC O B). Parameter
+    ; and intermediate bytes (ESC [ 1 ; 5 A) are consumed up to the final byte,
+    ; and any other sequence is dropped whole. ESC followed by anything but
+    ; '[' or 'O', or a control byte inside a sequence, ends the sequence and the
+    ; byte is handled as a normal key.
+.got_serial:
+    movzx   ecx, byte [rel esc_state]
+    test    ecx, ecx
+    jnz     .esc_follow
+    cmp     eax, 0x1B
+    jne     .got_char
+    mov     byte [rel esc_state], 1
+    jmp     .poll
+.esc_follow:
+    cmp     ecx, 1
+    jne     .esc_seq
+    cmp     eax, '['
+    je      .esc_open
+    cmp     eax, 'O'
+    je      .esc_open
+    mov     byte [rel esc_state], 0
+    cmp     eax, 0x1B
+    jne     .got_char
+    mov     byte [rel esc_state], 1     ; ESC ESC: the second one starts a sequence
+    jmp     .poll
+.esc_open:
+    mov     byte [rel esc_state], 2
+    jmp     .poll
+.esc_seq:
+    cmp     eax, 0x20
+    jb      .esc_abort                  ; control byte: not part of a sequence
+    cmp     eax, 0x40
+    jb      .poll                       ; 0x20..0x3F: parameter / intermediate byte
+    mov     byte [rel esc_state], 0     ; final byte
+    cmp     eax, 'A'
+    je      .hist_up
+    cmp     eax, 'B'
+    je      .hist_down
+    jmp     .poll
+.esc_abort:
+    mov     byte [rel esc_state], 0
 
 .got_char:
     ; Ignore trailing '\n' right after '\r'
@@ -713,6 +788,7 @@ console_readline:
     mov     byte [rel last_was_cr], 1
 .enter:
     mov     byte [r12 + rbx], 0
+    call    hist_save_line
     mov     edi, 10
     call    console_putc
     mov     rax, rbx
@@ -720,6 +796,44 @@ console_readline:
     pop     r12
     pop     rbx
     ret
+
+.hist_up:
+    mov     byte [rel last_was_cr], 0   ; arrows bypass .not_lf_after_cr: a CR typed
+                                        ; before this one no longer hides the next LF
+    mov     eax, [rel hist_count]
+    test    eax, eax
+    jz      .poll
+    cmp     dword [rel hist_view], -1
+    jne     .up_move
+    call    hist_save_draft             ; first Up: keep the line being typed
+    mov     eax, [rel hist_count]
+    dec     eax
+    mov     [rel hist_view], eax
+    jmp     .hist_show
+.up_move:
+    mov     eax, [rel hist_view]
+    test    eax, eax
+    jz      .poll                       ; already at the oldest line
+    dec     eax
+    mov     [rel hist_view], eax
+    jmp     .hist_show
+
+.hist_down:
+    mov     byte [rel last_was_cr], 0
+    cmp     dword [rel hist_view], -1
+    je      .poll
+    mov     eax, [rel hist_view]
+    inc     eax
+    cmp     eax, [rel hist_count]
+    jb      .down_ok
+    mov     dword [rel hist_view], -1   ; past the newest line: back to the draft
+    call    hist_load_draft
+    jmp     .poll
+.down_ok:
+    mov     [rel hist_view], eax
+.hist_show:
+    call    hist_load_view
+    jmp     .poll
 
 .got_eof:
     mov     byte [r12 + rbx], 0
@@ -1105,6 +1219,140 @@ check_reboot_key:
     je      machine_reboot
     ret
 
+; ----------------------------------------------------------------------------
+; Line history for console_readline (r12 = buf, rbx = len, r13 = max chars).
+; hist_buf holds the last HIST_MAX lines, oldest first; hist_view is the entry
+; on screen, -1 while editing the new line (saved in hist_draft on the first Up).
+; ----------------------------------------------------------------------------
+hist_save_line:                         ; buf is NUL-terminated here
+    test    ebx, ebx
+    jz      .ret
+    mov     eax, [rel hist_count]       ; skip a repeat of the newest entry
+    test    eax, eax
+    jz      .store
+    dec     eax
+    imul    eax, eax, LINE_BUF_SIZE
+    lea     rsi, [rel hist_buf]
+    add     rsi, rax
+    mov     rdi, r12
+.cmp:
+    mov     al, [rdi]
+    cmp     al, [rsi]
+    jne     .store
+    test    al, al
+    jz      .ret
+    inc     rdi
+    inc     rsi
+    jmp     .cmp
+.store:
+    mov     eax, [rel hist_count]
+    cmp     eax, HIST_MAX
+    jb      .append
+    lea     rdi, [rel hist_buf]         ; full: drop the oldest
+    lea     rsi, [rel hist_buf + LINE_BUF_SIZE]
+    mov     ecx, (HIST_MAX - 1) * LINE_BUF_SIZE
+    rep     movsb
+    mov     eax, HIST_MAX - 1
+.append:
+    imul    edx, eax, LINE_BUF_SIZE
+    inc     eax
+    mov     [rel hist_count], eax
+    lea     rdi, [rel hist_buf]
+    add     rdi, rdx
+    mov     rsi, r12
+.cp:
+    mov     al, [rsi]
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    test    al, al
+    jnz     .cp
+.ret:
+    ret
+
+hist_save_draft:
+    mov     byte [r12 + rbx], 0         ; the line is only terminated on Enter
+    lea     rdi, [rel hist_draft]
+    mov     rsi, r12
+    lea     ecx, [ebx + 1]
+    rep     movsb
+    ret
+
+hist_load_draft:
+    lea     rsi, [rel hist_draft]
+    jmp     hist_replace_line
+
+hist_load_view:
+    mov     eax, [rel hist_view]
+    imul    eax, eax, LINE_BUF_SIZE
+    lea     rsi, [rel hist_buf]
+    add     rsi, rax
+    ; fall through
+
+; rsi = NUL-terminated text: erase the line on screen and type rsi in its place
+hist_replace_line:
+    push    rsi
+.erase:                                 ; one "\b \b" per glyph, not per byte
+    test    ebx, ebx
+    jz      .put
+    dec     ebx
+    mov     al, [r12 + rbx]
+    and     al, 0xC0
+    cmp     al, 0x80
+    je      .erase                      ; UTF-8 continuation byte: no cell of its own
+    mov     al, 8                       ; "\b \b" on COM1, '\b' on VGA (as Backspace)
+    call    serial_putc
+    mov     al, ' '
+    call    serial_putc
+    mov     al, 8
+    call    serial_putc
+    mov     dil, 8
+    call    vga_putc_utf8
+    jmp     .erase
+.put:
+    call    vga_update_cursor
+    pop     rsi
+    ; rcx = bytes to copy: up to r13, but never ending inside a UTF-8 character.
+    ; If the limit cuts a character (the next source byte is a continuation
+    ; byte), back off to the lead byte so the whole character is left out.
+    xor     ecx, ecx
+.len:
+    cmp     rcx, r13
+    jae     .at_limit
+    cmp     byte [rsi + rcx], 0
+    je      .len_done
+    inc     rcx
+    jmp     .len
+.at_limit:
+    cmp     byte [rsi + rcx], 0         ; fits exactly
+    je      .len_done
+.back:
+    test    rcx, rcx
+    jz      .len_done
+    mov     al, [rsi + rcx]
+    and     al, 0xC0
+    cmp     al, 0x80
+    jne     .len_done
+    dec     rcx
+    jmp     .back
+.len_done:
+    xor     ebx, ebx
+    push    rcx                         ; [rsp + 8] = byte count, [rsp] = source
+    push    rsi
+.cp:
+    cmp     rbx, [rsp + 8]
+    jae     .done
+    mov     rsi, [rsp]
+    movzx   edi, byte [rsi + rbx]
+    mov     [r12 + rbx], dil
+    inc     rbx
+    call    console_putc
+    jmp     .cp
+.done:
+    add     rsp, 16
+    mov     byte [r12 + rbx], 0
+    ret
+
 ; ============================================================================
 ; Read-only Lookup Tables
 ; ============================================================================
@@ -1157,4 +1405,11 @@ utf8_rem:       resd 1
 vga_attr:       resb 1
 vga_wrap_buf:   resb VGA_COLS
 ps2_shift:      resb 1
+ps2_ext:        resb 1                  ; 1 after an 0xE0 prefix byte
+esc_state:      resb 1                  ; serial: 0, 1 after ESC, 2 inside ESC [ / ESC O
 last_was_cr:    resb 1
+alignb 4
+hist_count:     resd 1                  ; lines in hist_buf
+hist_view:      resd 1                  ; entry on screen, -1 = the new line
+hist_buf:       resb HIST_MAX * LINE_BUF_SIZE
+hist_draft:     resb LINE_BUF_SIZE

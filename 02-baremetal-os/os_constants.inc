@@ -112,3 +112,6 @@
 %define AP_STACK_SIZE       32768           ; 32 KiB per AP core (64 * 32K = 2 MiB in .bss)
 %define CMDLINE_BUF_SIZE    1024
 %define LINE_BUF_SIZE       1024
+%define HIST_MAX            8               ; console_readline: lines kept for Up/Down
+%define KEY_UP              0x100           ; ps2_try_getc: PS/2 arrow keys (E0 48 / E0 50)
+%define KEY_DOWN            0x101
