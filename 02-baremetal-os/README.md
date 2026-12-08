@@ -173,8 +173,13 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/nothink` | Disable reasoning mode (direct answers, default) |
 | `/tokens <text>` | Count the proposed prompt with the loaded tokenizer and current raw/think settings. Includes chat-template tokens in chat mode, before context-length clipping. Preserves history and pending `/more` continuation. |
 | `/status` | Print one versioned JSON readiness record with the active core count and live chat context usage |
-| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt |
+| `/bench` | Reset KV-cache and run built-in latency/throughput benchmark prompt (ignores `/system`) |
 | `/tlog`, `/tlog dump`, `/tlog wrap`, `/tlog nowrap`, `/tlog clear` | `TLOG=1` builds only. A bare `/tlog` shows the usage and the state; any other unrecognised `/tlog ...` line shows the usage. Token log of the current session: how many tokens it holds (of its capacity), how many were recorded and how many were not, and whether it overwrites when full; or print the kept token ids, oldest first, as one comma separated line; or switch overwriting on or off (all sessions); or `/tlog clear`, which shows what the log holds and asks for `/tlog clear yes`, which empties the current session's log (its counts and full-ring notices start again; other sessions are not touched). See `tlog=` |
+| `/temp [F]`, `/greedy` | Sampling temperature (`0` = greedy, the default; below `0.01` is greedy, above `2` is `2`). `/greedy` is `/temp 0`. No argument prints the sampling settings. |
+| `/top_p [F]`, `/top_k [N]` | Nucleus and top-k sampling (`top_p` is kept in `0.01..1`; `top_k=0`, the default, disables top-k). Top-k finds its cut-off with 24 bisection passes over the whole vocabulary for every sampled token, so decode is slower with it on |
+| `/seed [N]`, `/max [N]` | RNG seed (default 42) and max new tokens per reply. Every reply reseeds the RNG from `/seed`, so the same seed and prompt give the same reply, and two replies in a row do not continue one random sequence. |
+| `/system [text\|clear]` | System prompt, added when a conversation starts (empty history, e.g. after `/clear`). A context-full reset puts it back; a `ctx_shift` that drops old turns drops the system turn with the first one. Qwen3 builds only. |
+| `/stats`, `/ctx` | Context usage, sampling settings, system prompt, and the last reply's prefill/decode speed (`/ctx`: context usage only) |
 | `/clock` | Print TSC MHz vs effective frequency from APERF/MPERF (`0` / `n/a` when APERF does not increment, e.g. QEMU TCG) |
 | `/turbo on`, `/turbo off` | Apply or park the performance policy (EIST/HWP or `PERF_CTL`). Turbo is on at boot. Bare `/turbo` prints the current clock. |
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
@@ -197,10 +202,10 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `threads=N` | `0` | Limit active SMP cores (`0` = all online cores) |
 | `think=0\|1` | `0` | Enable or disable Qwen3 reasoning mode |
 | `raw=0\|1` | `0` | Skip Qwen3 chat template |
-| `ctx_shift=0..90` | `0` | `0`: when the context is full the whole chat is reset (unchanged). `P > 0`: drop only the oldest whole turns and keep the newest ones that fit in P% of the context (the first 4 tokens always stay). The KV-cache is moved in place, not recomputed, so it is instant; the kept turns are approximate. `raw=1` and the qwen35 kernel (its DeltaNet state cannot be rolled back) still reset |
+| `ctx_shift=0..90` | `0` | `0`: when the context is full the whole chat is reset (unchanged). `P > 0`: drop only the oldest whole turns and keep the newest ones that fit in P% of the context (the first 4 tokens always stay). The `/system` turn is part of the oldest turn, so it is dropped too. The KV-cache is moved in place, not recomputed, so it is instant; the kept turns are approximate. `raw=1` and the qwen35 kernel (its DeltaNet state cannot be rolled back) still reset |
 | `single_turn=0\|1` | `0` | Disable multi-turn KV-cache retention (`0` = multi-turn chat by default) |
-| `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy) |
-| `topp=F` | `0.95` | Top-p threshold |
+| `temp=F` | `0.0` | Sampling temperature (`0.0` = greedy; below `0.01` is greedy, above `2` is `2`) |
+| `topp=F` | `0.95` | Top-p threshold (kept in `0.01..1`) |
 | `seed=N` | `42` | PRNG seed |
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
