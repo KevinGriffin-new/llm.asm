@@ -49,7 +49,9 @@ default rel
 %define SESSION_SINGLE_TURN 48
 %define SESSION_PRINT_TOKENS 52
 %define SESSION_TRUNC_POS 56
-%define SESSION_CTX 64
+%define SESSION_TOPK 64
+%define SESSION_SEED 72
+%define SESSION_CTX 80
 %define SESSION_CS (SESSION_CTX + CTX_SIZE)   ; ctx_shift turn list (cs_state_save)
 %define SESSION_SLOT_SIZE (SESSION_CS + CS_STATE_SIZE)
 %endif
@@ -128,6 +130,7 @@ extern kv_trim
 extern g_kv_pool_blocks
 extern g_kv_free_blocks
 extern tok_build_chat_prompt
+extern tok_build_chat_prompt_sys
 extern tok_write_stdout
 extern argmax_f32
 extern sample_top_p
@@ -208,7 +211,11 @@ kernel_main:
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
+    mov     qword [rel opt_topk], 0
+    mov     qword [rel opt_seed], 42
     mov     qword [rel opt_rng], 42
+    mov     dword [rel stat_valid], 0
+    mov     byte [rel opt_system_buf], 0
 
     ; Copy & parse Multiboot cmdline if present (flags bit 2 = 0x04)
     mov     eax, [r12 + MBI_FLAGS]
@@ -735,7 +742,7 @@ kernel_main:
 %if MAX_CHAT_SESSIONS > 1
 %define CHK_AFTER_TOKENS .chk_sessions
 %else
-%define CHK_AFTER_TOKENS .run_user_prompt
+%define CHK_AFTER_TOKENS .chk_samp
 %endif
 .chk_tokens:
     mov     rdi, r12
@@ -790,7 +797,7 @@ kernel_main:
 .use_prefix_cmp:
     mov     al, [rdi]
     cmp     al, [rsi]
-    jne     .run_user_prompt
+    jne     .chk_samp
     inc     rdi
     inc     rsi
     loop    .use_prefix_cmp
@@ -878,6 +885,168 @@ kernel_main:
     call    vga_set_color
     mov     edi, 1
     call    write_cstr
+    jmp     .repl_loop
+%endif
+
+    ; Sampling / system prompt / stats commands
+.chk_samp:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_greedy]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_stats
+    mov     dword [rel opt_temp], 0
+    call    print_samp_cmd
+    jmp     .repl_loop
+
+.chk_stats:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_stats]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ctx
+    call    print_stats_cmd
+    jmp     .repl_loop
+
+.chk_ctx:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_ctx]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_temp
+    call    print_ctx_cmd
+    jmp     .repl_loop
+
+    ; cmd_eq_or_args: eax = match, rdx = first argument or 0
+.chk_temp:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_temp]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_topp
+    test    rdx, rdx
+    jz      .show_samp
+    mov     rdi, rdx
+    call    parse_f32
+    vmovss  [rel opt_temp], xmm0
+    call    clamp_samp_opts
+.show_samp:
+    call    print_samp_cmd
+    jmp     .repl_loop
+
+.chk_topp:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_top_p]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_topk
+    test    rdx, rdx
+    jz      .show_samp
+    mov     rdi, rdx
+    call    parse_f32
+    vmovss  [rel opt_topp], xmm0
+    call    clamp_samp_opts
+    jmp     .show_samp
+
+.chk_topk:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_top_k]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_seed
+    test    rdx, rdx
+    jz      .show_samp
+    mov     rdi, rdx
+    call    parse_u64
+    mov     [rel opt_topk], rax
+    jmp     .show_samp
+
+.chk_seed:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_seed]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_max
+    test    rdx, rdx
+    jz      .show_samp
+    mov     rdi, rdx
+    call    parse_u64
+    test    rax, rax
+    jnz     .seed_ok
+    mov     eax, 1                      ; xorshift state must be non-zero
+.seed_ok:
+    mov     [rel opt_seed], rax
+    mov     [rel opt_rng], rax
+    jmp     .show_samp
+
+.chk_max:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_max]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .chk_system
+    test    rdx, rdx
+    jz      .show_samp
+    mov     rdi, rdx
+    call    parse_u64
+    test    rax, rax
+    jnz     .max_lo_ok
+    mov     eax, 1
+.max_lo_ok:
+    cmp     rax, MAX_GEN_TOKENS
+    jbe     .max_st
+    mov     eax, MAX_GEN_TOKENS
+.max_st:
+    mov     [rel opt_max_tok], rax
+    jmp     .show_samp
+
+.chk_system:
+%ifdef QWEN35
+    jmp     .run_user_prompt            ; Qwen3 chat template only
+%else
+    mov     rdi, r12
+    lea     rsi, [rel cmd_system]
+    call    cmd_eq_or_args
+    test    eax, eax
+    jz      .run_user_prompt
+    test    rdx, rdx
+    jz      .show_sys
+    mov     rbx, rdx
+    mov     rdi, rdx
+    lea     rsi, [rel cmd_sys_clear]
+    call    str_eq
+    test    eax, eax
+    jz      .sys_copy
+    mov     byte [rel opt_system_buf], 0
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cleared]
+    call    write_cstr
+    jmp     .repl_loop
+.sys_copy:
+    lea     rdi, [rel opt_system_buf]
+    mov     rsi, rbx
+    mov     ecx, LINE_BUF_SIZE - 1
+.sys_cp:
+    mov     al, [rsi]
+    mov     [rdi], al
+    test    al, al
+    jz      .sys_done
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .sys_cp
+    mov     byte [rdi], 0
+.sys_done:
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_set]
+    call    write_cstr
+    jmp     .repl_loop
+.show_sys:
+    call    print_system_cmd
     jmp     .repl_loop
 %endif
 
@@ -983,12 +1152,24 @@ close_trunc_turn:
     ret
 
 ; Encode rdi into the reusable prompt buffer without advancing model state.
+; The /system prompt is prepended only when a conversation starts (chat_pos 0),
+; and never in single-turn runs such as /bench, so their numbers stay comparable.
 encode_turn_prompt:
+    mov     [rel g_turn_prompt], rdi
     mov     rsi, [rel g_ctx + CTX_BUF_PROMPT]
     mov     edx, MAX_PROMPT_TOKENS
     mov     ecx, [rel opt_raw]
     mov     r8d, [rel opt_think]
-    jmp     tok_build_chat_prompt
+    xor     r9d, r9d
+    cmp     qword [rel g_chat_pos], 0
+    jne     .go
+    cmp     dword [rel opt_single_turn], 0
+    jne     .go
+    cmp     byte [rel opt_system_buf], 0
+    je      .go
+    lea     r9, [rel opt_system_buf]
+.go:
+    jmp     tok_build_chat_prompt_sys
 
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
@@ -1005,6 +1186,8 @@ run_inference:
 
     mov     [rel cur_show_ttft], esi
     lea     rbp, [rel g_ctx]
+    mov     rax, [rel opt_seed]
+    mov     [rel opt_rng], rax          ; each reply restarts from /seed (reproducible)
 
     ; /more: keep decoding from the current KV state, no new prompt
     cmp     dword [rel g_continue], 0
@@ -1072,6 +1255,11 @@ run_inference:
     mov     edi, 1
     lea     rsi, [rel msg_ctx_full]
     call    write_cstr
+    cmp     byte [rel opt_system_buf], 0
+    je      .ctx_room_ok
+    mov     rdi, [rel g_turn_prompt]    ; history is gone: put the system turn back
+    call    encode_turn_prompt
+    mov     r12, rax
 .ctx_room_ok:
     mov     rax, [rbp + CTX_MAX_SEQ]
     cmp     r12, rax
@@ -1323,6 +1511,9 @@ run_inference:
 
     ; --- PERFORMANCE SUMMARY (green on VGA) ---
 .print_stats:
+    mov     [rel stat_n_prompt], r12
+    mov     [rel stat_n_gen], r15
+    mov     dword [rel stat_valid], 1
     mov     dil, VGA_ATTR_GREEN
     call    vga_set_color
 
@@ -1515,6 +1706,10 @@ session_save_current:
     mov     [r8 + SESSION_MAX_TOK], rax
     mov     rax, [rel opt_rng]
     mov     [r8 + SESSION_RNG], rax
+    mov     rax, [rel opt_topk]
+    mov     [r8 + SESSION_TOPK], rax
+    mov     rax, [rel opt_seed]
+    mov     [r8 + SESSION_SEED], rax
     mov     eax, [rel opt_temp]
     mov     [r8 + SESSION_TEMP], eax
     mov     eax, [rel opt_topp]
@@ -1550,6 +1745,10 @@ session_restore:
     mov     [rel opt_max_tok], rax
     mov     rax, [rdx + SESSION_RNG]
     mov     [rel opt_rng], rax
+    mov     rax, [rdx + SESSION_TOPK]
+    mov     [rel opt_topk], rax
+    mov     rax, [rdx + SESSION_SEED]
+    mov     [rel opt_seed], rax
     mov     eax, [rdx + SESSION_TEMP]
     mov     [rel opt_temp], eax
     mov     eax, [rdx + SESSION_TOPP]
@@ -1753,6 +1952,7 @@ pick_next_token:
 %endif
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
+    mov     r9, [rel opt_topk]
     jmp     sample_top_p
 
 %ifdef QWEN35
@@ -1998,6 +2198,213 @@ tap_emit:
     pop     rbp
 %endif
     pop     rbx
+    ret
+
+; ============================================================================
+; /temp /top_p /top_k /seed /max, /ctx, /system and /stats printers
+; ============================================================================
+write_f32_2dp:                          ; xmm0 = f32, written with 2 decimals on fd 1
+    vcvtss2sd xmm0, xmm0, xmm0
+    mov     edi, 1
+    jmp     write_f64_2dp
+
+; ----------------------------------------------------------------------------
+; clamp_samp_opts: keep opt_temp and opt_topp where sampling stays finite.
+; temp below SAMP_TEMP_MIN (also negative, NaN) -> 0 = greedy; above
+; SAMP_TEMP_MAX -> SAMP_TEMP_MAX (1/temp would overflow for a tiny temp, and the
+; softmax then gives NaN). top_p is clamped to [SAMP_TOPP_MIN, 1], NaN -> 1.
+; Clobbers eax, xmm0.
+; ----------------------------------------------------------------------------
+clamp_samp_opts:
+    vmovss  xmm0, [rel opt_temp]
+    vucomiss xmm0, [rel f_samp_temp_min]
+    jae     .temp_hi                    ; >= min (CF=0; NaN sets CF)
+    mov     dword [rel opt_temp], 0
+    jmp     .topp
+.temp_hi:
+    vucomiss xmm0, [rel f_samp_temp_max]
+    jbe     .topp
+    mov     eax, [rel f_samp_temp_max]
+    mov     [rel opt_temp], eax
+.topp:
+    vmovss  xmm0, [rel opt_topp]
+    vucomiss xmm0, [rel f_samp_topp_min]
+    jp      .topp_max                   ; NaN -> 1
+    jae     .topp_hi
+    mov     eax, [rel f_samp_topp_min]
+    mov     [rel opt_topp], eax
+    ret
+.topp_hi:
+    vucomiss xmm0, [rel f_samp_topp_max]
+    jbe     .ret
+.topp_max:
+    mov     eax, [rel f_samp_topp_max]
+    mov     [rel opt_topp], eax
+.ret:
+    ret
+
+print_samp_cmd:
+    sub     rsp, 8
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_samp]
+    call    write_cstr
+    vmovss  xmm0, [rel opt_temp]
+    call    write_f32_2dp
+    vmovss  xmm0, [rel opt_temp]
+    vxorps  xmm1, xmm1, xmm1
+    vucomiss xmm0, xmm1
+    ja      .not_greedy
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_greedy]
+    call    write_cstr
+.not_greedy:
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_topp]
+    call    write_cstr
+    vmovss  xmm0, [rel opt_topp]
+    call    write_f32_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_topk]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_topk]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_max]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_max_tok]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_samp_seed]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel opt_seed]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    add     rsp, 8
+    ret
+
+print_ctx_cmd:
+    sub     rsp, 8
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_cmd]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_chat_pos]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_ctx_tok]
+    call    write_cstr
+    add     rsp, 8
+    ret
+
+%ifndef QWEN35
+print_system_cmd:
+    sub     rsp, 8
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    cmp     byte [rel opt_system_buf], 0
+    jne     .has
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_empty]
+    call    write_cstr
+    add     rsp, 8
+    ret
+.has:
+    mov     edi, 1
+    lea     rsi, [rel msg_sys_cur]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel opt_system_buf]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    add     rsp, 8
+    ret
+%endif
+
+print_stats_cmd:
+    sub     rsp, 8
+    call    print_ctx_cmd
+    call    print_samp_cmd
+%ifndef QWEN35
+    call    print_system_cmd
+%endif
+    cmp     dword [rel stat_valid], 0
+    jne     .have
+    mov     dil, VGA_ATTR_CYAN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_none]
+    call    write_cstr
+    add     rsp, 8
+    ret
+.have:
+    mov     dil, VGA_ATTR_GREEN
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_last]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel stat_n_prompt]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_pf]
+    call    write_cstr
+    mov     rax, [rel tm_prefill_end]   ; prefill tok/s
+    sub     rax, [rel tm_prefill_start]
+    jnz     .pf_nz
+    mov     eax, 1
+.pf_nz:
+    vcvtsi2sd xmm1, xmm1, rax
+    vcvtsi2sd xmm0, xmm0, qword [rel stat_n_prompt]
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_dec]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel stat_n_gen]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_d2]
+    call    write_cstr
+    mov     rax, [rel tm_decode_end]    ; decode tok/s over n_gen - 1 steps
+    sub     rax, [rel tm_decode_start]
+    jnz     .dc_nz
+    mov     eax, 1
+.dc_nz:
+    vcvtsi2sd xmm1, xmm1, rax
+    mov     rax, [rel stat_n_gen]
+    cmp     rax, 1
+    jbe     .dc_cnt
+    dec     rax
+.dc_cnt:
+    vcvtsi2sd xmm0, xmm0, rax
+    vmulsd  xmm0, xmm0, [rel d_1e9]
+    vdivsd  xmm0, xmm0, xmm1
+    mov     edi, 1
+    call    write_f64_2dp
+    mov     edi, 1
+    lea     rsi, [rel msg_stats_tps]
+    call    write_cstr
+    add     rsp, 8
     ret
 
 ; ============================================================================
@@ -2680,6 +3087,7 @@ parse_cmdline:
     lea     rdi, [rel cmd_val_buf]
     call    parse_f32
     vmovss  [rel opt_temp], xmm0
+    call    clamp_samp_opts
     jmp     .tok_lp
 
 .chk_topp:
@@ -2691,6 +3099,7 @@ parse_cmdline:
     lea     rdi, [rel cmd_val_buf]
     call    parse_f32
     vmovss  [rel opt_topp], xmm0
+    call    clamp_samp_opts
     jmp     .tok_lp
 
 .chk_seed:
@@ -2705,6 +3114,7 @@ parse_cmdline:
     jnz     .st_seed
     mov     rax, 1
 .st_seed:
+    mov     [rel opt_seed], rax
     mov     [rel opt_rng], rax
     jmp     .tok_lp
 
@@ -2754,6 +3164,11 @@ parse_cmdline:
 ; Read-Only Strings & Constants
 ; ============================================================================
 section .rodata
+align 4
+f_samp_temp_min: dd 0.01                ; SAMP_TEMP_MIN: lower temps are greedy
+f_samp_temp_max: dd 2.0                 ; SAMP_TEMP_MAX
+f_samp_topp_min: dd 0.01                ; SAMP_TOPP_MIN
+f_samp_topp_max: dd 1.0
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
@@ -2809,12 +3224,43 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
                 db ", /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
+                db "Sampling: /temp [F]  /greedy  /top_p [F]  /top_k [N]  /seed [N]  /max [N]", 10
+                db "/system [text|clear] (applied when a conversation starts)  /stats  /ctx", 10
+                db "/clear asks for confirmation; /reset clears at once. Up/Down recall previous lines.", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
+cmd_greedy:     db "/greedy", 0
+cmd_stats:      db "/stats", 0
+cmd_ctx:        db "/ctx", 0
+cmd_temp:       db "/temp", 0
+cmd_top_p:      db "/top_p", 0
+cmd_top_k:      db "/top_k", 0
+cmd_seed:       db "/seed", 0
+cmd_max:        db "/max", 0
+cmd_system:     db "/system", 0
+cmd_sys_clear:  db "clear", 0
+msg_samp:          db "[samp] temp=", 0
+msg_samp_greedy:   db " (greedy)", 0
+msg_samp_topp:     db "  top_p=", 0
+msg_samp_topk:     db "  top_k=", 0
+msg_samp_max:      db "  max=", 0
+msg_samp_seed:     db "  seed=", 0
+msg_ctx_cmd:       db "[ctx] ", 0
+msg_ctx_tok:       db " tokens", 10, 0
+msg_sys_empty:     db "[system] (empty): /system <text> to set, /system clear to wipe", 10, 0
+msg_sys_cur:       db "[system] ", 0
+msg_sys_set:       db "[system] set (takes effect when a conversation starts, e.g. after /clear)", 10, 0
+msg_sys_cleared:   db "[system] cleared", 10, 0
+msg_stats_none:    db "[stats] no replies yet", 10, 0
+msg_stats_last:    db "[stats] last prefill ", 0
+msg_stats_pf:      db " tok, ", 0
+msg_stats_dec:     db " tok/s; decode ", 0
+msg_stats_d2:      db " tok, ", 0
+msg_stats_tps:     db " tok/s", 10, 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
 msg_more_none:  db "[chat] nothing to continue (only a reply cut at max_tokens, as the last turn)", 10, 0
-msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_ctx_full:   db "[chat] context full, history reset (system prompt kept). /ctx for usage.", 10, 0
 msg_shift1:     db "[chat] context full: dropped the oldest ", 0
 msg_shift2:     db " turn(s), ", 0
 msg_shift3:     db " tokens kept", 10, 0
@@ -2981,6 +3427,11 @@ opt_max_tok:      resq 1
 opt_ctx_len:      resq 1
 opt_req_threads:  resq 1
 opt_rng:          resq 1
+opt_seed:         resq 1
+opt_topk:         resq 1
+g_turn_prompt:    resq 1
+stat_n_prompt:    resq 1
+stat_n_gen:       resq 1
 opt_temp:         resd 1
 opt_topp:         resd 1
 opt_think:        resd 1
@@ -3013,3 +3464,5 @@ opt_prompt_buf:   resb CMDLINE_BUF_SIZE
 cmd_key_buf:      resb 32
 cmd_val_buf:      resb CMDLINE_BUF_SIZE
 g_line_buf:       resb LINE_BUF_SIZE
+opt_system_buf:   resb LINE_BUF_SIZE
+stat_valid:       resd 1

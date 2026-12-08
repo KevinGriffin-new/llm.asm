@@ -18,6 +18,7 @@ section .text
 
 global tok_encode_bpe
 global tok_build_chat_prompt
+global tok_build_chat_prompt_sys
 global tok_write_stdout
 %ifndef BARE_METAL
 global g_tok_pretok
@@ -261,19 +262,27 @@ tok_bpe_piece:
 ; rdi = prompt, rsi = out_toks, rdx = max_toks, rcx = raw_mode, r8 = think_mode
 ; Returns total number of tokens written to out_toks, or TOK_TOO_LONG (-1)
 ; when the prompt does not fit.
+;
+; tok_build_chat_prompt_sys: same, plus r9 = system prompt (0 or "" = none) for
+; a leading <|im_start|>system turn. Ignored in QWEN35 builds. TOK_TOO_LONG
+; also when the system prompt does not fit.
 ; ----------------------------------------------------------------------------
 tok_build_chat_prompt:
+    xor     r9d, r9d                    ; no system prompt; fall through
+tok_build_chat_prompt_sys:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15                         ; 5 pushes -> 16B aligned
+    sub     rsp, 32                     ; [rsp]=system [rsp+8]=think [rsp+16]=prompt len
 
     mov     r12, rdi                    ; prompt
     mov     r13, rsi                    ; out_toks
     mov     r14, rdx                    ; max_toks
     mov     r15, rcx                    ; raw_mode
-    mov     rbx, r8                     ; think_mode
+    mov     [rsp + 8], r8               ; think_mode
+    mov     [rsp], r9                   ; system
 
     mov     rdi, r12
     call    str_len                     ; rax = prompt byte length
@@ -290,9 +299,36 @@ tok_build_chat_prompt:
     jmp     .done
 
 .chat_mode:
+    xor     ebx, ebx                    ; rbx = tokens written so far
 %ifdef QWEN35
     ; Template ids come from g_ctx (header-driven; Qwen3 legacy ids when the header fields are 0)
     lea     r15, [rel g_ctx]            ; raw_mode no longer needed
+%else
+    ; Optional system turn: <|im_start|> system \n {system} <|im_end|> \n
+    mov     r9, [rsp]
+    test    r9, r9
+    jz      .user_turn
+    cmp     byte [r9], 0
+    je      .user_turn
+    mov     [rsp + 16], rax             ; save user prompt byte length
+    mov     dword [r13 + 0], TOK_IM_START
+    mov     dword [r13 + 4], TOK_SYSTEM
+    mov     dword [r13 + 8], TOK_NL
+    mov     rdi, r9
+    call    str_len
+    mov     rdi, [rsp]
+    mov     rsi, rax
+    lea     rdx, [r13 + 12]
+    lea     rcx, [r14 - 24]             ; room for the 5 system tags + user tags
+    call    tok_encode_bpe
+    test    rax, rax
+    js      .done                       ; TOK_TOO_LONG
+    lea     rbx, [rax + 3]
+    mov     dword [r13 + rbx*4 + 0], TOK_IM_END
+    mov     dword [r13 + rbx*4 + 4], TOK_NL
+    add     rbx, 2
+    mov     rax, [rsp + 16]             ; restore user prompt length
+.user_turn:
 %endif
     ; Prefix: <|im_start|> user \n  (3 tokens)
 %ifdef QWEN35
@@ -303,20 +339,22 @@ tok_build_chat_prompt:
     mov     edx, [r15 + CTX_TOK_NL]
     mov     [r13 + 8], edx
 %else
-    mov     dword [r13 + 0], TOK_IM_START
-    mov     dword [r13 + 4], TOK_USER
-    mov     dword [r13 + 8], TOK_NL
+    mov     dword [r13 + rbx*4 + 0], TOK_IM_START
+    mov     dword [r13 + rbx*4 + 4], TOK_USER
+    mov     dword [r13 + rbx*4 + 8], TOK_NL
 %endif
 
-    ; Encode user message into out_toks + 3
+    ; Encode user message after the 3-token prefix
     mov     rdi, r12
     mov     rsi, rax
-    lea     rdx, [r13 + 12]
-    lea     rcx, [r14 - 16]
+    lea     rdx, [r13 + rbx*4 + 12]
+    mov     rcx, r14
+    sub     rcx, rbx
+    sub     rcx, 16
     call    tok_encode_bpe
     test    rax, rax
     js      .done                       ; TOK_TOO_LONG
-    lea     rcx, [rax + 3]              ; current count
+    lea     rcx, [rax + rbx + 3]        ; current count
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)
 %ifdef QWEN35
@@ -345,7 +383,7 @@ tok_build_chat_prompt:
 %else
     ; If think_mode == 0, append empty think block: <think>\n\n</think>\n\n (4 tokens)
 %endif
-    test    rbx, rbx
+    cmp     qword [rsp + 8], 0          ; think_mode
 %ifdef QWEN35
     jnz     .think_on
     mov     edx, [r15 + CTX_TOK_THINK_START]
@@ -379,6 +417,7 @@ tok_build_chat_prompt:
 .ret_cnt:
     mov     rax, rcx
 .done:
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13
