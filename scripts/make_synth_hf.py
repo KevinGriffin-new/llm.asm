@@ -140,6 +140,8 @@ SHAPES = {
     "tiny": dict(dim=64, hidden=96, layers=2, heads=4, kv_heads=2, head_dim=32),
     # Qwen3-0.6B attention geometry with a small embedding and MLP for CPU tests.
     "hd128": dict(dim=64, hidden=96, layers=2, heads=16, kv_heads=8, head_dim=128),
+    # dim a multiple of 256, for Q4_K tensors (the Q4_K LM head)
+    "q256": dict(dim=256, hidden=512, layers=2, heads=4, kv_heads=2, head_dim=64),
     "s4": dict(dim=160, hidden=608, layers=4, heads=8, kv_heads=2, head_dim=32),
     "q17": dict(dim=2048, hidden=6144, layers=28, heads=16, kv_heads=8, head_dim=128),
     "q4": dict(dim=2560, hidden=9728, layers=36, heads=32, kv_heads=8, head_dim=128),

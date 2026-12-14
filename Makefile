@@ -476,6 +476,7 @@ qwen3-8b-check:
 # Offline exporters on fabricated checkpoints with Phase 1 loader checks.
 export-check: $(TARGET) qwen3-8b-check
 	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
+	python3 scripts/test_q4k_head.py --work $(BUILD)/q4khead-test --engine $(TARGET)
 	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
 	python3 scripts/test_export_gguf_qwen3.py --engine $(TARGET) $(GGUF_CHECK_ARGS)
 

@@ -34,7 +34,10 @@ come in 64-weight groups of 32 bytes: byte j of group g holds weight 64g+j in
 its low nibble and weight 64g+32+j in its high nibble. Offset 112 is reserved
 for HDR_OFF_LM_HEAD (uint64, 0 = tied). The per-projection Q4 mask is a u32 at
 offset 120 (bit i: q,k,v,o,gate,up,down); bytes 124..127 are reserved.
-FLAG_Q4_LAYERS (8) / FLAG_Q4_EMBED (16) / FLAG_Q4K (32). v3 is reserved for
+FLAG_Q4_LAYERS (8) / FLAG_Q4_EMBED (16) / FLAG_Q4K (32) / FLAG_Q4K_HEAD (128:
+--head-quant q4_k, a separate Q4_K [vocab, dim] LM head at off_lm_head, after the
+final norm; set together with FLAG_TIED_EMB for tied models, whose Q8_0
+embedding stays the input lookup). v3 is reserved for
 Qwen3.5 hybrid and is not written. Norms stay FP32. Tensors still stream a
 block of rows at a time, including when an importance matrix is used.
 
@@ -115,6 +118,7 @@ LAYER_TYPE_LINEAR_ATTN = 1
 FLAG_Q4_LAYERS = 8
 FLAG_Q4_EMBED = 16
 FLAG_Q4K = 32  # Q4 layer projections use Q4_K; embedding Q4 is always Q4_0
+FLAG_Q4K_HEAD = 128  # off_lm_head holds a separate Q4_K LM head (embedding stays Q8_0)
 VERSION_V4 = 4
 HEADER_SIZE = 128
 HEADER_SIZE_V3 = 256
@@ -799,7 +803,7 @@ def write_f32_vector(out, ck: Checkpoint, name: str, n: int):
 
 
 def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16",
-                q4_mask: int = 0, q4_embed: bool = False) -> int:
+                q4_mask: int = 0, q4_embed: bool = False, q4k_head: bool = False) -> int:
     """Exact size of the .asmbin export_model writes for config c."""
     sh = 4 if scale_dtype == "fp16" else 3
     def rs(k, is_q4=False):
@@ -815,14 +819,16 @@ def asmbin_size(c: dict, tok_blob_len: int, scale_dtype: str = "fp16",
         layer = align64(layer) + m_ * rs(k, bool(q4_mask >> bit & 1))
     pos = align64(pos) + c["n_layers"] * align64(layer)
     pos = align64(align64(pos) + 4 * dim)
-    if not c["tied"]:
+    if q4k_head:
+        pos = align64(pos + c["vocab_size"] * q4_row_stride(dim))   # separate Q4_K lm_head
+    elif not c["tied"]:
         pos = align64(pos + c["vocab_size"] * rs(dim))   # untied lm_head
     return pos
 
 
 def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_dtype: str = "fp16",
                  quant: str = "q8_0", embed_quant: str = "q8_0", q4_search: str = "rmse",
-                 q8_keep=(), imatrix=None):
+                 q8_keep=(), imatrix=None, head_quant: str = "q8_0"):
     t0 = time.time()
     use_fp16 = scale_dtype == "fp16"
     version = VERSION_V2 if use_fp16 else VERSION_V1
@@ -836,6 +842,14 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     if q4_embed and not tie_emb:
         raise ExportError("Q4 embedding / LM head is only valid when embeddings are tied; "
                           "an untied lm_head is always written Q8_0")
+    q4k_head = head_quant == "q4_k"
+    if q4k_head:
+        if not use_fp16:
+            raise ExportError("--head-quant q4_k requires --scale-dtype fp16")
+        if q4_embed:
+            raise ExportError("--head-quant q4_k needs a Q8_0 embedding (--embed-quant q8_0)")
+        if dim % 256:
+            raise ExportError(f"--head-quant q4_k requires dim % 256 == 0 (dim={dim})")
 
     # per-projection Q4_0 mask (bit i = proj i in q,k,v,o,gate,up,down order)
     groups = {"qkv": 0x07, "o": 0x08, "gate_up": 0x30, "down": 0x40}
@@ -848,7 +862,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     q4k = q4_layers and quant == "q4_k"
     if (q4_layers or q4_embed) and not use_fp16:
         raise ExportError("Q4 requires --scale-dtype fp16")
-    if q4_layers or q4_embed:
+    if q4_layers or q4_embed or q4k_head:
         version = VERSION_V4
         need = 256 if q4k else 64
         # only the K of actual Q4 tensors must meet the block size
@@ -900,7 +914,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     tok_blob = build_tokenizer_blob(tok_path, vocab_size)
-    expect = asmbin_size(c, len(tok_blob), scale_dtype, q4_mask=q4_mask, q4_embed=q4_embed)
+    expect = asmbin_size(c, len(tok_blob), scale_dtype, q4_mask=q4_mask, q4_embed=q4_embed, q4k_head=q4k_head)
     print(f"Expected output size: {expect:,} bytes ({expect / (1024**3):.2f} GiB)")
 
     with atomic_output(out_path) as out:
@@ -969,7 +983,22 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
         #    the embedding. Tied models keep off_lm_head = 0, so their header
         #    bytes are unchanged.
         off_lm_head = 0
-        if not tie_emb:
+        if q4k_head:
+            # 5'. Separate Q4_K LM head (HDR_FLAG_Q4K_HEAD): the embedding stays Q8_0
+            #     for the input lookup. Importance: the imatrix "lm_head" channels
+            #     (mean square of the final-normed hidden state) when present,
+            #     else the final RMSNorm weight squared (what the kernel's
+            #     run-time rebuild, lmhead_select, uses).
+            off_lm_head = pad64(out)
+            if im is not None and "lm_head" in im.files:
+                imp, src_imp = im["lm_head"], "imatrix lm_head"
+            else:
+                g = ck.read_f32("model.norm.weight").astype(np.float32)
+                imp, src_imp = g * g, "final-norm weight^2"
+            head = "model.embed_tokens.weight" if tie_emb else "lm_head.weight"
+            print(f"Quantizing LM head {head} ({vocab_size}, {dim}) -> Q4_K (importance: {src_imp})...")
+            write_q4k_matrix(out, ck, head, (vocab_size, dim), imp=imp)
+        elif not tie_emb:
             off_lm_head = pad64(out)
             print(f"Quantizing untied lm_head ({vocab_size}, {dim}) -> Q8_0 (scale_dtype={scale_dtype})...")
             write_q8_matrix(out, ck, "lm_head.weight", (vocab_size, dim), scale_dtype)
@@ -983,6 +1012,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             flags |= FLAG_Q4_EMBED
         if q4k:
             flags |= FLAG_Q4K
+        if q4k_head:
+            flags |= FLAG_Q4K_HEAD
         eos_1 = 151645  # <|im_end|>
         eos_2 = 151643  # <|endoftext|>
         # Q8 v1/v2 still write zeros at 112..127 (HDR_OFF_LM_HEAD=0, mask=0).
@@ -1011,7 +1042,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
             layer_stride,
             off_final_norm,
             file_size,
-            off_lm_head,    # 112: untied Q8_0 lm_head (0 = tied)
+            off_lm_head,    # 112: untied Q8_0 lm_head or the Q4_K head (0 = tied)
             q4_mask,        # HDR_Q4_MASK at 120 (0 for v1/v2)
             b"\x00" * 4,    # bytes 124..127 reserved
         )
@@ -1024,7 +1055,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
     print(f"\nExport complete: {out_path}")
     layer_quant = quant if q4_layers else "q8_0"
     print(f"  Format       : .asmbin v{version} (layers={layer_quant.upper()} mask=0x{q4_mask:02x}, "
-          f"embed={embed_quant.upper()}, scale_dtype={scale_dtype}, flags=0x{flags:x})")
+          f"embed={embed_quant.upper()}, head={head_quant.upper()}, scale_dtype={scale_dtype}, flags=0x{flags:x})")
     print(f"  Total size   : {file_size:,} bytes ({file_size / (1024**2):.2f} MiB)")
     print(f"  off_tokenizer: {off_tokenizer:,}")
     print(f"  off_embed    : {off_embed:,}")
@@ -1312,6 +1343,11 @@ def main():
                     help="Weight type of the per-layer projections (q4_0 / q4_k -> .asmbin v4; Qwen3.5: q4_0 slots in v3)")
     ap.add_argument("--embed-quant", choices=["q8_0", "q4_0"], default="q8_0",
                     help="Weight type of the tied embedding / LM head")
+    ap.add_argument("--head-quant", choices=["q8_0", "q4_k"], default="q8_0",
+                    help="LM head: q8_0 = the tied embedding (or the untied Q8_0 lm_head), "
+                         "q4_k = a separate Q4_K head after the final norm (HDR_FLAG_Q4K_HEAD, .asmbin v4); "
+                         "the embedding lookup stays Q8_0. Importance from --imatrix (key lm_head) "
+                         "or the final-norm weight squared")
     ap.add_argument("--q8-keep", default="",
                     help="with --quant q4_0: comma list of projection groups kept Q8_0 (qkv,o,gate_up,down)")
     ap.add_argument("--q4-search", choices=["rmse", "none"], default="rmse",
@@ -1323,7 +1359,7 @@ def main():
         with open(os.path.join(args.model_dir, "config.json"), "r") as f:
             cfg = json.load(f)
         if is_qwen35(cfg):  # Qwen3.5 is v3; --quant q4_0 writes Q4_0 slots (flags2 FLAG2_EXT_QUANT)
-            if args.quant == "q4_k" or args.embed_quant != "q8_0" or args.imatrix:
+            if args.quant == "q4_k" or args.embed_quant != "q8_0" or args.imatrix or args.head_quant != "q8_0":
                 raise ExportError("Qwen3.5 (.asmbin v3) supports --quant q8_0 or q4_0 with a Q8_0 embedding "
                                   "and no --imatrix")
             export_model_v3(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
@@ -1332,7 +1368,8 @@ def main():
         else:
             export_model(args.model_dir, args.out, args.max_seq_len, scale_dtype=args.scale_dtype,
                          quant=args.quant, embed_quant=args.embed_quant, q4_search=args.q4_search,
-                         q8_keep=[g for g in args.q8_keep.split(",") if g], imatrix=args.imatrix)
+                         q8_keep=[g for g in args.q8_keep.split(",") if g], imatrix=args.imatrix,
+                         head_quant=args.head_quant)
     except ExportError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
