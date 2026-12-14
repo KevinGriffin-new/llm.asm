@@ -97,6 +97,9 @@ global q8_xs_ptr
 %if !AVX1
 global q8_xsum_ptr
 global matmul_q4k_range
+%ifndef QWEN35
+global g_rq_impT
+%endif
 %endif
 %ifdef Q1_CPU
 global dequant_row_q1_0
@@ -163,7 +166,8 @@ matmul_set_fp16:
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void matmul_set_wq4(uint64 wtype)
-; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K (AVX2), 3 for Q1_0 (Q1_CPU).
+; rdi = 0 for Q8_0, 1 for Q4_0, 2 for Q4_K (AVX2), 3 for Q1_0 (Q1_CPU),
+; 4 = requantize Q8_0 rows to Q4_K rows (requant_q4k.inc, AVX2).
 ; Applies to the following matmul_q8_0_range calls on every core.
 ; ----------------------------------------------------------------------------
 matmul_set_wq4:
@@ -1364,8 +1368,15 @@ matmul_weight_dispatch:
 %endif
     cmp     dword [rel g_wtype], 2
     je      matmul_q4k_range
+%ifndef QWEN35
+    cmp     dword [rel g_wtype], WTYPE_REQ_Q4K
+    je      requant_q4k_range           ; Q8_0 -> Q4_K head rebuild (thread-pool job)
+%endif
     jmp     matmul_q4_0_range
 
+%ifndef QWEN35
+%include "requant_q4k.inc"
+%endif
 
 %endif
 

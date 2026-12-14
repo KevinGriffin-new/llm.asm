@@ -43,6 +43,9 @@ extern tok_build_chat_prompt
 extern g_tok_pretok
 extern tok_write_stdout
 extern model_init
+%ifndef QWEN35
+extern lmhead_select
+%endif
 extern g_model_err
 extern model_free
 extern transformer_forward
@@ -336,8 +339,34 @@ _start:
     lea     rsi, [rel flg_nobatch]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_lmhead
     mov     dword [rel g_prefill_batch], 1   ; per token
+    jmp     .arg_next
+
+.chk_lmhead:
+    mov     rdi, r14
+    lea     rsi, [rel flg_lmhead]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_dumphead
+    inc     rbx
+    cmp     rbx, r12
+    jae     .err_missing_value
+    mov     rax, [r13 + rbx*8]
+    mov     [rel opt_lmhead], rax
+    jmp     .arg_next
+
+.chk_dumphead:                          ; --dump-lm-head <path> (tests: the head bytes in use)
+    mov     rdi, r14
+    lea     rsi, [rel flg_dumphead]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    inc     rbx
+    cmp     rbx, r12
+    jae     .err_missing_value
+    mov     rax, [r13 + rbx*8]
+    mov     [rel opt_dumphead], rax
     jmp     .arg_next
 
 .chk_help:
@@ -376,6 +405,79 @@ _start:
     mov     rdi, [rel opt_threads]
     call    tp_init
     mov     [rel opt_threads], rax
+
+    ; --lm-head q8|q4k (a Q4_K head is rebuilt from the Q8_0 one unless the file has it)
+    mov     r14, [rel opt_lmhead]
+    test    r14, r14
+    jz      .lmh_done
+%ifdef QWEN35
+    jmp     .err_lmhead
+%else
+    mov     rdi, r14
+    lea     rsi, [rel s_lmh_q8]
+    call    str_eq
+    xor     ebx, ebx
+    test    eax, eax
+    jnz     .lmh_sel
+    mov     rdi, r14
+    lea     rsi, [rel s_lmh_q4k]
+    call    str_eq
+    mov     ebx, 2
+    test    eax, eax
+    jz      .err_lmhead
+.lmh_sel:
+    call    sys_clock_ns
+    mov     r15, rax
+    mov     edi, ebx
+    call    lmhead_select
+    test    rax, rax
+    js      .err_lmhead
+    call    sys_clock_ns
+    sub     rax, r15
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     r15, rax
+    mov     edi, 2
+    lea     rsi, [rel msg_lmh_q8]
+    test    ebx, ebx
+    jz      .lmh_msg
+    lea     rsi, [rel msg_lmh_q4k]
+.lmh_msg:
+    call    write_cstr
+    mov     edi, 2
+    mov     rsi, r15
+    call    write_u64
+    mov     edi, 2
+    lea     rsi, [rel msg_lmh_ms]
+    call    write_cstr
+%endif
+.lmh_done:
+%ifndef QWEN35
+    mov     rdi, [rel opt_dumphead]
+    test    rdi, rdi
+    jz      .dh_done
+    call    sys_openat_wr
+    test    rax, rax
+    js      .dh_done
+    mov     r15, rax
+    lea     rbx, [rel g_ctx]
+    mov     rax, [rbx + CTX_DIM]
+    mov     rdx, rax
+    shr     rdx, 4                      ; fp16 scales
+    cmp     dword [rbx + CTX_HEAD_WTYPE], 0
+    je      .dh_q8
+    shr     rax, 1                      ; Q4 codes
+.dh_q8:
+    add     rdx, rax
+    imul    rdx, [rbx + CTX_VOCAB_SIZE]
+    mov     edi, r15d
+    mov     rsi, [rbx + CTX_LMHEAD_PTR]
+    call    sys_write_all
+    mov     rdi, r15
+    call    sys_close
+.dh_done:
+%endif
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -639,6 +741,13 @@ _start:
     lea     rsi, [rel msg_usage]
     call    write_cstr
     xor     edi, edi
+    call    sys_exit_group
+
+.err_lmhead:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_lmhead]
+    call    write_cstr
+    mov     edi, 2
     call    sys_exit_group
 
 .err_model:
@@ -1171,6 +1280,14 @@ flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_pretok:     db "--pretok", 0
 flg_nobatch:    db "--no-batch", 0
+flg_lmhead:     db "--lm-head", 0
+flg_dumphead:   db "--dump-lm-head", 0
+s_lmh_q8:       db "q8", 0
+s_lmh_q4k:      db "q4k", 0
+msg_lmh_q8:     db "lm-head: Q8_0 (", 0
+msg_lmh_q4k:    db "lm-head: Q4_K (", 0
+msg_lmh_ms:     db " ms)", 10, 0
+msg_err_lmhead: db "error: --lm-head takes q8 or q4k, and q4k needs the AVX2 build, a Q8_0 head with fp16 scales and dim % 256 == 0", 10, 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1247,6 +1364,8 @@ msg_usage:
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
     db "  --no-batch           Prefill token by token (default: batches of 32)", 10
+    db "  --lm-head <q8|q4k>   LM head: q4k rebuilds a Q4_K head from the Q8_0 one at load", 10
+    db "                       (default: whatever the model file has)", 10
     db "  -h, --help           Show this help", 10, 0
 
 section .bss
@@ -1260,6 +1379,8 @@ opt_tokens_csv:   resq 1
 bad_tok:          resq 1
 opt_dump_logits:  resq 1
 opt_dump_all:     resq 1
+opt_lmhead:       resq 1
+opt_dumphead:     resq 1
 dump_all_fd:      resq 1
 opt_rng:          resq 1
 g_chat_pos:       resq 1

@@ -195,6 +195,7 @@ greater than one. In single-session builds `/new` is an alias for `/clear`.
 | `/new` | Multi-session builds: allocate a fresh isolated session and switch to it. Single-session builds: same as `/clear` |
 | `/sessions` | List active sessions with their position and KV blocks, plus pool usage (multi-session builds only) |
 | `/use N` | Switch to active session `N` (multi-session builds only) |
+| `/head [q8|q4k]` | Show or switch the LM head (Qwen3 builds, AVX2). `q4k` uses a Q4_K head: the model file's if it has one (`HDR_FLAG_Q4K_HEAD`), otherwise one rebuilt in RAM from the Q8_0 head on all cores the first time (about 175 MB for Qwen3-1.7B, kept for later switches). `q8` goes back. The default is the file's head (Q8_0 unless the file carries a Q4_K one); a reboot returns to it. The embedding lookup stays Q8_0. |
 | `/halt` or `/quit` | Trigger clean ACPI S5 poweroff |
 | `/reboot` | Hard reset: `0xCF9 <- 0x02, 0x06, 0x0E` first, then 8042 pulse if present (skipped if port `0x64` reads `0xFF` or stays full), then triple fault. Serial markers: `rst:cf9`, `rst:kbc`, `rst:tf`. |
 | `Ctrl-R` or serial BREAK | Same hard reset, works at any time over COM1, including mid-prefill/mid-generation (polled once per token) |

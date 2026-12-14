@@ -715,6 +715,12 @@ kernel_main:
     jmp     .repl_loop
 
 .chk_ext:                               ; commands of the optional builds
+%ifndef QWEN35
+    mov     rdi, r12                    ; /head [q8|q4k]: LM head
+    call    head_cmd
+    test    eax, eax
+    jnz     .repl_loop
+%endif
 %if TLOG
     mov     rdi, r12                    ; /tlog ...
     call    tlogcmd
@@ -3197,6 +3203,8 @@ parse_cmdline:
     pop     rbx
     ret
 
+%include "headcmd.inc"
+
 ; ============================================================================
 ; Read-Only Strings & Constants
 ; ============================================================================
@@ -3273,7 +3281,11 @@ msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens"
                 db "/system [text|clear] (applied when a conversation starts)  /stats  /ctx", 10
                 db "/clear asks for confirmation; /reset clears at once. Up/Down recall previous lines.", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10
-                db "/pci lists the PCI devices (network controllers are marked)", 10, 0
+                db "/pci lists the PCI devices (network controllers are marked)", 10
+%ifndef QWEN35
+                db "/head [q8|q4k] shows or switches the LM head (q4k: Q4_K, rebuilt from the Q8_0 head in RAM)", 10
+%endif
+                db 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 cmd_greedy:     db "/greedy", 0
 cmd_stats:      db "/stats", 0
@@ -3408,6 +3420,9 @@ completion_commands:
     dq cmd_ctx, 4
     dq cmd_greedy, 7
     dq cmd_halt, 5
+%ifndef QWEN35
+    dq cmd_head, 5
+%endif
     dq cmd_help, 5
     dq cmd_max, 4
     dq cmd_more, 5

@@ -58,6 +58,13 @@ default rel
 %else
 %define Q4_CPU FAST_Q8
 %endif
+; Run-time Q8_0 -> Q4_K LM-head rebuild (lmhead_select): matmul.asm requant_q4k.inc
+%ifndef QWEN35
+%define LMH_REQUANT (FAST_Q8 && !SSE2 && !AVX1)
+%if LMH_REQUANT
+extern g_rq_impT
+%endif
+%endif
 
 %ifndef BARE_METAL
 extern sys_openat_ro
@@ -429,6 +436,11 @@ model_init:
     test    edx, HDR_FLAG_Q4_EMBED
     setnz   r9b
     mov     r11d, 1                     ; Q4 layer type: 1 = Q4_0
+%if AVX1 || SSE2
+    test    edx, HDR_FLAG_Q4K_HEAD
+    lea     rax, [rel me_q4k_isa]
+    jnz     .err_shape
+%endif
     test    edx, HDR_FLAG_Q4K
 %if AVX1 || SSE2
     lea     rax, [rel me_q4k_isa]
@@ -659,6 +671,37 @@ model_init:
     add     rax, r15                    ; absolute 64-bit pointer
 .lmh_set:
     mov     [rbx + CTX_LMHEAD_PTR], rax
+%ifndef QWEN35
+    ; LM head selection: Q8_0 (the default), Q4_0 when the tied embedding is
+    ; Q4_0, Q4_K when the file carries a separate Q4_K head (HDR_FLAG_Q4K_HEAD).
+    ; CTX_HEAD_Q8_PTR keeps the Q8_0 head for lmhead_select ("/head q8").
+    mov     [rbx + CTX_HEAD_Q8_PTR], rax
+    mov     qword [rbx + CTX_HEAD_Q4K_PTR], 0
+    mov     dword [rbx + CTX_HEAD_WTYPE], 0
+    cmp     dword [rbx + CTX_Q4_EMBED], 0
+    je      .hd_q8
+    mov     dword [rbx + CTX_HEAD_WTYPE], 1
+    mov     qword [rbx + CTX_HEAD_Q8_PTR], 0
+.hd_q8:
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_Q1
+    jz      .hd_q1
+    mov     qword [rbx + CTX_HEAD_Q8_PTR], 0
+.hd_q1:
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_Q4K_HEAD
+    jz      .hd_done
+    mov     rax, [r15 + HDR_OFF_LM_HEAD]
+    add     rax, r15
+    mov     [rbx + CTX_LMHEAD_PTR], rax
+    mov     [rbx + CTX_HEAD_Q4K_PTR], rax
+    mov     dword [rbx + CTX_HEAD_WTYPE], 2
+    mov     rax, [rbx + CTX_EMB_PTR]    ; tied: the Q8_0 embedding is still a Q8_0 head
+    test    dword [r15 + HDR_FLAGS], HDR_FLAG_TIED_EMB
+    jnz     .hd_q8set
+    xor     eax, eax                    ; untied: the file has no Q8_0 head
+.hd_q8set:
+    mov     [rbx + CTX_HEAD_Q8_PTR], rax
+.hd_done:
+%endif
 
 %ifdef QWEN35
     ; Count full-attention / DeltaNet layers (model_check accepted every type and the DeltaNet shape)
@@ -1055,6 +1098,10 @@ model_check:
     mov     rcx, [rdi + HDR_OFF_LM_HEAD]
     test    edx, HDR_FLAG_TIED_EMB
     jz      .mc_untied
+%ifndef QWEN35
+    test    edx, HDR_FLAG_Q4K_HEAD      ; tied embedding + separate Q4_K head
+    jnz     .mc_untied
+%endif
     lea     rax, [rel me_tiedhead]
     test    rcx, rcx
     jnz     .mc_ret
@@ -1138,14 +1185,14 @@ model_check:
     cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V4
     je      .mc_v4
     lea     rax, [rel me_q4flag]
-    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K
+    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K | HDR_FLAG_Q4K_HEAD
     jnz     .mc_ret
     jmp     .mc_scale
 .mc_v4:
     lea     rax, [rel me_q4]
     test    edx, HDR_FLAG_FP16_SCALES
     jz      .mc_ret
-    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED
+    test    edx, HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED | HDR_FLAG_Q4K_HEAD
     jz      .mc_ret
     test    edx, HDR_FLAG_Q4K
     jz      .mc_v4mask
@@ -1192,6 +1239,15 @@ model_check:
     test    r10d, esi
     jnz     .mc_ret
 .mc_v4ke:
+    test    edx, HDR_FLAG_Q4K_HEAD      ; Q4_K head: K = dim % 256, Q8_0 embedding
+    jz      .mc_v4kq
+    lea     rax, [rel me_q4khead]
+    test    edx, HDR_FLAG_Q4_EMBED
+    jnz     .mc_ret
+    test    r9d, 255
+    jnz     .mc_ret
+    lea     rax, [rel me_q4]
+.mc_v4kq:
     test    edx, HDR_FLAG_Q4_EMBED      ; embedding Q4 is always Q4_0 (K % 64)
     jz      .mc_scale
     test    r9d, 63
@@ -1520,6 +1576,18 @@ model_check:
     mov     rdx, [rdi + HDR_OFF_LM_HEAD]   ; untied lm_head: same size as embed
     test    rdx, rdx                    ; (rsi unchanged by .mc_in)
     jz      .mc_no_lmh
+%ifndef QWEN35
+    test    dword [rdi + HDR_FLAGS], HDR_FLAG_Q4K_HEAD
+    jz      .mc_lmh_in
+    mov     rsi, r9                     ; Q4_K head: vocab * (dim/2 + dim/16)
+    shr     rsi, 1
+    mov     rcx, r9
+    shr     rcx, 4
+    add     rsi, rcx
+    mov     ecx, [rdi + HDR_VOCAB_SIZE]
+    imul    rsi, rcx
+.mc_lmh_in:
+%endif
     call    .mc_in
 .mc_no_lmh:
     lea     rsi, [r9 * 4]
@@ -2491,7 +2559,7 @@ transformer_forward:
 
 %ifndef QWEN35
 %if Q4_CPU
-    mov     edi, [rbx + CTX_Q4_EMBED]   ; Q4 only when the head is tied
+    mov     edi, [rbx + CTX_HEAD_WTYPE] ; 0 Q8_0, 1 Q4_0 (tied Q4 embedding), 2 Q4_K
 %ifdef Q1_CPU
     or      edi, [rbx + CTX_Q1_TYPE]
 %endif
@@ -2645,6 +2713,128 @@ transformer_prefill:
     pop     r12
     pop     rbx
     ret
+
+%ifndef QWEN35
+; ----------------------------------------------------------------------------
+; int64 lmhead_select(uint64 wtype /*rdi*/) -> rax
+; Switches the LM head of g_ctx: wtype 0 = the model's Q8_0 head, 2 = a Q4_K
+; head. Without a Q4_K head in the file, the first Q4_K selection rebuilds
+; one in RAM from the Q8_0 head (vocab * (dim/2 + dim/16) bytes, kept for
+; later switches): requant_q4k_range on the thread pool (tp_init done), with
+; the final RMSNorm weight squared as the per-channel importance (the LM-head
+; inputs are rmsnorm(x) * g, so g^2 tracks their mean square).
+; Returns 0, or LMH_ERR_NONE (no such head / unsupported build or geometry),
+; LMH_ERR_OOM (no memory for the rebuilt head). The embedding is unchanged.
+; Call only from the REPL / CLI with no inference in flight.
+; ----------------------------------------------------------------------------
+global lmhead_select
+lmhead_select:
+    push    rbx
+    push    r12
+    push    r13
+    lea     rbx, [rel g_ctx]
+    test    rdi, rdi
+    jnz     .q4k
+    mov     rax, [rbx + CTX_HEAD_Q8_PTR]
+    test    rax, rax
+    jz      .err_none
+    mov     [rbx + CTX_LMHEAD_PTR], rax
+    mov     dword [rbx + CTX_HEAD_WTYPE], 0
+    xor     eax, eax
+    jmp     .ret
+.q4k:
+%if LMH_REQUANT
+    cmp     rdi, 2
+    jne     .err_none
+    mov     rax, [rbx + CTX_HEAD_Q4K_PTR]
+    test    rax, rax
+    jnz     .use
+    mov     r12, [rbx + CTX_HEAD_Q8_PTR]
+    test    r12, r12
+    jz      .err_none
+    cmp     dword [rbx + CTX_SCALE_SHIFT], 4    ; fp16 block scales only
+    jne     .err_none
+    mov     rax, [rbx + CTX_DIM]
+    test    eax, 255
+    jnz     .err_none
+    cmp     rax, MODEL_MAX_K
+    ja      .err_none
+    ; importance, transposed per super-block: imp[sb][i][j] = max(g[sb*256 + 32j + i]^2, 1e-10)
+    mov     rsi, [rbx + CTX_FINAL_NORM_PTR]
+    lea     rdi, [rel g_lmh_imp]
+    vmovss  xmm2, [rel lmh_imp_min]
+    xor     ecx, ecx
+.imp_lp:
+    vmovss  xmm0, [rsi + rcx * 4]
+    vmulss  xmm0, xmm0, xmm0
+    vmaxss  xmm0, xmm0, xmm2
+    mov     rdx, rcx
+    and     rdx, -256                   ; sb * 256
+    mov     r8, rcx
+    and     r8, 31                      ; i
+    lea     rdx, [rdx + r8 * 8]
+    mov     r8, rcx
+    shr     r8, 5
+    and     r8, 7                       ; j
+    add     rdx, r8
+    vmovss  [rdi + rdx * 4], xmm0
+    inc     rcx
+    cmp     rcx, [rbx + CTX_DIM]
+    jb      .imp_lp
+    ; buffer: vocab * (dim/2 + dim/16)
+    mov     rax, [rbx + CTX_DIM]
+    mov     rcx, rax
+    shr     rax, 1
+    shr     rcx, 4
+    add     rax, rcx
+    imul    rax, [rbx + CTX_VOCAB_SIZE]
+    mov     rdi, rax
+    call    sys_mmap_anon
+    test    rax, rax
+    jle     .err_oom
+    mov     r13, rax
+    lea     rax, [rel g_lmh_imp]
+    mov     [rel g_rq_impT], rax
+    mov     edi, WTYPE_REQ_Q4K
+    call    matmul_set_wq4
+    mov     rdi, r12                    ; Q8_0 rows
+    mov     rsi, [rbx + CTX_BUF_X]      ; (quantized and ignored)
+    mov     rdx, r13                    ; Q4_K rows
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     r8,  [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+    xor     edi, edi
+    call    matmul_set_wq4
+    mov     qword [rel g_rq_impT], 0
+    mov     [rbx + CTX_HEAD_Q4K_PTR], r13
+    mov     rax, r13
+.use:
+    mov     [rbx + CTX_LMHEAD_PTR], rax
+    mov     dword [rbx + CTX_HEAD_WTYPE], 2
+    xor     eax, eax
+    jmp     .ret
+.err_oom:
+    mov     rax, LMH_ERR_OOM
+    jmp     .ret
+%else
+    mov     rax, [rbx + CTX_HEAD_Q4K_PTR]   ; a build without the rebuild: file head only
+    test    rax, rax
+    jz      .err_none
+    cmp     rdi, 2
+    jne     .err_none
+    mov     [rbx + CTX_LMHEAD_PTR], rax
+    mov     dword [rbx + CTX_HEAD_WTYPE], 2
+    xor     eax, eax
+    jmp     .ret
+%endif
+.err_none:
+    mov     rax, LMH_ERR_NONE
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+%endif
 
 %if PREFILL_BATCHED
 ; ----------------------------------------------------------------------------
@@ -3103,7 +3293,11 @@ transformer_forward_batch:
     call    rmsnorm_avx2
 
 %if !AVX1
+%ifdef QWEN35
     mov     edi, [rbx + CTX_Q4_EMBED]
+%else
+    mov     edi, [rbx + CTX_HEAD_WTYPE] ; 0 Q8_0, 1 Q4_0 (tied Q4 embedding), 2 Q4_K
+%endif
     call    matmul_set_wq4
 %endif
     mov     rdi, [rbx + CTX_LMHEAD_PTR] ; lm_head (== embed when tied)
@@ -3850,6 +4044,8 @@ me_qtype:  db "error: descriptor weight types need flags2 EXT_QUANT, Q8_0 or Q4_
 %else
 me_q4flag: db "error: Q4 flags are not valid on a v1/v2 .asmbin", 10, 0
 me_q4:     db "error: Q4 version, mask or block size is invalid", 10, 0
+lmh_imp_min: dd 0x2EDBE6FF            ; 1e-10f
+me_q4khead: db "error: Q4_K LM head needs a Q8_0 embedding and dim % 256 == 0", 10, 0
 me_q4embed: db "error: Q4 embedding / LM head flag is only valid when embeddings are tied", 10, 0
 %if FAST_Q8 == 0
 me_q4_fast: db "error: v4 Q4 models require FAST_Q8=1", 10, 0
@@ -3868,6 +4064,12 @@ me_q1build: db "error: Q1_0 requires the Linux AVX2 FAST_Q8=1 build", 10, 0
 %endif
 
 section .bss
+%ifndef QWEN35
+%if LMH_REQUANT
+alignb 32
+g_lmh_imp:   resd MODEL_MAX_K           ; LM-head importance, transposed (lmhead_select)
+%endif
+%endif
 alignb 64
 g_ctx: resb CTX_SIZE
 alignb 8

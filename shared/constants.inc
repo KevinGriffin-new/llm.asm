@@ -64,6 +64,11 @@
 %define HDR_FLAG_Q4_EMBED   16          ; v4: tied embedding / LM head is Q4_0
 %define HDR_FLAG_Q4K        32          ; v4: the Q4 layer projections use the Q4_K layout
 %define HDR_FLAG_Q1         64          ; v4: all matrices use packed native Q1_0
+%define HDR_FLAG_Q4K_HEAD   128         ; v4: off_lm_head holds a separate Q4_K [vocab, dim] LM head
+                                        ;     (the embedding stays Q8_0; may be set with TIED_EMB)
+%define LMH_ERR_NONE        -1          ; lmhead_select: no such head / unsupported
+%define LMH_ERR_OOM         -2          ; lmhead_select: no memory for the rebuilt head
+%define WTYPE_REQ_Q4K       4           ; matmul_set_wq4: requantize Q8_0 rows to Q4_K (requant_q4k.inc)
 %endif
 
 %define HDR_MAGIC           0
@@ -338,7 +343,11 @@
 %define CTX_KV_HEAD_BYTES   472         ; uint64: stride between kv heads (Linux: a whole context of positions)
 %define CTX_KV_V_OFF        480         ; uint64: offset of the V half from a block's K
 %define CTX_KV_BLOCK_BYTES  488         ; uint64: total bytes per block (K half + V half)
-%define CTX_SIZE            496
+; LM head selection (the projection behind CTX_LMHEAD_PTR)
+%define CTX_HEAD_WTYPE      496         ; uint32: 0 Q8_0, 1 Q4_0 (Q4 embedding), 2 Q4_K
+%define CTX_HEAD_Q8_PTR     504         ; uint64: the model's Q8_0 head (tied embedding or lm_head), or 0
+%define CTX_HEAD_Q4K_PTR    512         ; uint64: a Q4_K head (from the file or rebuilt in RAM), or 0
+%define CTX_SIZE            520
 %endif
 
 ; --- Batched prefill ---
