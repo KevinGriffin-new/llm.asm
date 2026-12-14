@@ -50,6 +50,12 @@ extern console_wake
 extern fb_draw_cell
 extern fb_redraw
 extern g_fb_on
+%ifndef NET
+%define NET 0
+%endif
+%if NET
+extern netcmd_idle
+%endif
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -726,6 +732,9 @@ console_readline:
     je      .hist_down
     jmp     .got_char                   ; a lone PS/2 Esc (27) is dropped there
 .idle:
+%if NET
+    call    netcmd_idle                 ; keep answering ARP and ping at the prompt
+%endif
 %ifdef KVM_IDLE
     call    console_idle
 %else

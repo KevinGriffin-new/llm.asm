@@ -16,7 +16,7 @@ Every round it sends one broadcast frame (ethertype 0x88B5) and one ARP request,
 
 | on screen | meaning |
 |---|---|
-| `nic=` | the driver that came up: 1 r8169, 2 e1000, 3 RTL8139, 4 virtio-net, 5 USB Ethernet (only the drivers in the build can come up) |
+| `nic=` | the driver that came up: 1 r8169, 2 e1000, 3 RTL8139, 4 virtio-net, 5 USB Ethernet, 6 Intel I217/I218/I219 (only the drivers in the build can come up); the Intel driver also writes `[i219]` step lines on COM1 (`nettest-serial.elf` only) |
 | `step= xid= bmsr= adv=`, `physt=`, `r8169 sent=` | r8169 only: where its init got to, chip id, PHY state, its own counters |
 | `link=`, `round=`, `tx ok= fail=` | link state, rounds run, frames handed to the card |
 | `rx total= arp= ip= other=`, `last type=` | frames received, and the last one |

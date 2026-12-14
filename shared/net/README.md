@@ -43,6 +43,9 @@ The rules a driver follows:
 | File | Cards | Verified |
 |---|---|---|
 | `virtio_net.asm` | virtio-net, legacy (1af4:1000) and modern (1af4:1041) interfaces | QEMU only (both interfaces) |
+| `i219.asm` | Intel I217, I218 (8 ids) and I219 (55 ids, 8086:156f on Sunrise Point up to 57ba) - the PCH LAN port of Intel chipsets since 2013 (`nic_type` 6) | One board on real hardware: an I219-LM (8086:15bb, ThinkCentre M920s, Q370): link up, DHCP lease, ARP and ping answered. No other id has run on hardware. QEMU has no I217/I218/I219 model, so only the shared receive and transmit paths run there (see below) |
+
+`i219.asm` is only the PCH LAN parts; it follows FreeBSD's `sys/dev/e1000` start-up (ME and ULP handshake, PHY semaphore, SMBus and LANPHYPC recovery, the I219 descriptor-ring flush) and its header names the FreeBSD function behind every step (FreeBSD's BSD-3-Clause notice is reproduced there). Every step can be logged on COM1 as `[i219] ...` lines (`nicutil.asm` `nic_log_*`; off by default, on with `make os NET=1 NIC_LOG=1`, and always on in `nettest-serial.elf`), so the first boot on new hardware can be diagnosed from the serial console alone. Known gaps are listed at the end of the header (for example the Sunrise Point TARC0 / IOSFPC errata and the ME-less ULP clean-up); the ids of those parts are in the table anyway, as in FreeBSD.
 
 ## What a consumer provides
 

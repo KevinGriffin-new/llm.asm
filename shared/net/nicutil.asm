@@ -13,10 +13,22 @@
 ;                                                     nic_tscmhz (nic_init sets it from its
 ;                                                     argument), or on port 0x80 reads (about
 ;                                                     1 us each) while that is 0.
+;
+;   Driver step logging, straight to COM1 (0x3F8; a missing or uninitialised port only
+;   costs a bounded wait). Every call keeps every register. Off by default (nic_log_on is 0);
+;   assemble with -DNIC_LOG=1 (make os NET=1 NIC_LOG=1) to start with it on.
+;           nic_log_s(rsi = zero-terminated text)
+;           nic_log_x(edx = value)                    8 hex digits
+;           nic_log_mac(rsi = 6 bytes)                aa:bb:cc:dd:ee:ff
+;           nic_log_nl()                              CR LF
 ; ============================================================================
+%ifndef NIC_LOG
+%define NIC_LOG 0
+%endif
 global nic_map
 global nic_udelay
 global nic_tscmhz
+global nic_log_s, nic_log_x, nic_log_mac, nic_log_nl, nic_log_on
 
 extern pml4_table
 
@@ -109,6 +121,113 @@ nic_udelay:
     jnz     .io
     ret
 
+; ---------------------------------------------------------------------------
+; logging on COM1
+; ---------------------------------------------------------------------------
+log_putc:                               ; al; keeps every register
+    push    rax
+    push    rcx
+    push    rdx
+    mov     ah, al
+    mov     dx, 0x3FD
+    mov     ecx, 100000
+.w: in      al, dx
+    test    al, 0x20                    ; transmit holding register empty
+    jnz     .go
+    pause
+    dec     ecx
+    jnz     .w
+.go:mov     al, ah
+    mov     dx, 0x3F8
+    out     dx, al
+    pop     rdx
+    pop     rcx
+    pop     rax
+    ret
+
+nic_log_s:
+    cmp     dword [rel nic_log_on], 0
+    je      .r
+    push    rax
+    push    rsi
+.l: mov     al, [rsi]
+    test    al, al
+    jz      .d
+    call    log_putc
+    inc     rsi
+    jmp     .l
+.d: pop     rsi
+    pop     rax
+.r: ret
+
+nic_log_x:
+    cmp     dword [rel nic_log_on], 0
+    je      .r
+    push    rax
+    push    rcx
+    push    rdx
+    mov     ecx, 8
+.l: rol     edx, 4
+    mov     eax, edx
+    and     eax, 0xF
+    add     al, '0'
+    cmp     al, '9'
+    jbe     .p
+    add     al, 'a' - '9' - 1
+.p: call    log_putc
+    dec     ecx
+    jnz     .l
+    pop     rdx
+    pop     rcx
+    pop     rax
+.r: ret
+
+nic_log_mac:
+    cmp     dword [rel nic_log_on], 0
+    je      .r
+    push    rax
+    push    rcx
+    push    rdx
+    xor     ecx, ecx
+.l: test    ecx, ecx
+    jz      .b
+    mov     al, ':'
+    call    log_putc
+.b: movzx   edx, byte [rsi + rcx]
+    mov     eax, edx
+    shr     eax, 4
+    call    .nib
+    mov     eax, edx
+    call    .nib
+    inc     ecx
+    cmp     ecx, 6
+    jb      .l
+    pop     rdx
+    pop     rcx
+    pop     rax
+.r: ret
+.nib:
+    and     eax, 0xF
+    add     al, '0'
+    cmp     al, '9'
+    jbe     .np
+    add     al, 'a' - '9' - 1
+.np:jmp     log_putc
+
+nic_log_nl:
+    cmp     dword [rel nic_log_on], 0
+    je      .r
+    push    rax
+    mov     al, 13
+    call    log_putc
+    mov     al, 10
+    call    log_putc
+    pop     rax
+.r: ret
+
+section .data
+align 4
+nic_log_on:     dd NIC_LOG
 
 section .bss
 align 4096

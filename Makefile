@@ -97,9 +97,11 @@ CHAT_SESSIONS ?= 1
 # all off the kernel has none of their code:
 #   TLOG=1  token log and /tlog (tlog= tlog_wrap= boot options)
 #   NET=1   network drivers (PCI cards) and /net (ip= gw=)
+#   NIC_LOG=1  with NET=1: the Intel driver's step-by-step [i219] log on COM1 (off by default)
 #   KVM_IDLE=1  halt idle vCPUs at the console on KVM with xAPIC
 TLOG ?= 0
 NET ?= 0
+NIC_LOG ?= 0
 KVM_IDLE ?= 0
 
 ifneq ($(words $(CHAT_SESSIONS)),1)
@@ -181,6 +183,9 @@ OS_SUFFIX := $(OS_SUFFIX)-tlog
 endif
 ifeq ($(NET),1)
 OS_SUFFIX := $(OS_SUFFIX)-net
+ifeq ($(NIC_LOG),1)
+OS_SUFFIX := $(OS_SUFFIX)-niclog
+endif
 endif
 ifeq ($(KVM_IDLE),1)
 IDLE_SUFFIX := -idle
@@ -196,6 +201,9 @@ OS_AFLAGS  += -DQWEN35=1
 endif
 ifeq ($(KVM_IDLE),1)
 OS_AFLAGS  += -DKVM_IDLE=1
+endif
+ifeq ($(NIC_LOG),1)
+OS_AFLAGS  += -DNIC_LOG=1
 endif
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
@@ -224,7 +232,7 @@ endif
 
 # NET=1 adds the network drivers (shared/net/) and /net (02-baremetal-os/net/)
 NET_CORE    := nic nicutil netstack dhcp
-NET_DRIVERS := virtio_net
+NET_DRIVERS := virtio_net i219
 ifeq ($(NET),1)
 OS_OBJS += $(OS_BUILD)/netcmd.o $(OS_BUILD)/pci.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
 endif

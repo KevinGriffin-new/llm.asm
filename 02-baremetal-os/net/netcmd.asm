@@ -29,6 +29,9 @@
 ;            was bad (nothing changed), 0 not ours
 ;   int  netcmd_check(void)
 ;            eax = 0 if the network is started, -1 (and a message) if not
+;   void netcmd_idle(void)
+;            for the console's wait loop: when the network is started, answer what has
+;            arrived (ARP, ping), so the machine is reachable while it sits at the prompt
 ;   uint32 net_parse_ip(const char *s /*rsi*/)    "a.b.c.d" -> address in packet byte
 ;            order, 0 if bad
 ;   net_print(rsi = string), net_print_u(rsi = number), net_print_ip(edi = address)
@@ -38,6 +41,7 @@
 global netcmd
 global netcmd_opt
 global netcmd_check
+global netcmd_idle
 global net_parse_ip
 global net_print
 global net_print_u
@@ -50,6 +54,7 @@ extern nic_link
 extern nic_type
 extern net_init
 extern net_announce
+extern net_poll
 extern dhcp_acquire
 extern dhcp_refresh
 extern dhcp_ip
@@ -346,7 +351,7 @@ card_line:
     lea     rsi, [rel s_ns_card]
     call    puts
     mov     eax, [rel nic_type]
-    cmp     eax, 5
+    cmp     eax, 6
     ja      .unk
     lea     rdx, [rel nic_names]
     mov     rsi, [rdx + rax*8]
@@ -421,6 +426,13 @@ netcmd_check:
 .yes:
     xor     eax, eax
     ret
+
+; netcmd_idle: net_poll when started, nothing otherwise. Keeps no state of its own.
+netcmd_idle:
+    cmp     dword [rel g_up], 0
+    je      .r
+    jmp     net_poll
+.r: ret
 
 pipset:                                 ; edi = address or 0 -> "a.b.c.d" / "not set"
     test    edi, edi
@@ -526,7 +538,7 @@ key_gw:     db "gw", 0
 val_dhcp:   db "dhcp", 0
 s_dot:      db ".", 0
 s_noip:     db "Network not configured: /net ip=dhcp, or /net ip=a.b.c.d gw=a.b.c.d, then /net start.", 10, 0
-s_nonic:    db "No supported network card (PCI: RTL8168g/gu/h, RTL8139, Intel e1000 / 82574L, virtio-net).", 10, 0
+s_nonic:    db "No supported network card (PCI: RTL8168g/gu/h, RTL8139, Intel e1000 / 82574L, Intel I217 / I218 / I219, virtio-net).", 10, 0
 s_n_usage:  db "Usage: /net [ip=a.b.c.d|dhcp] [gw=a.b.c.d] [start|stop]", 10, 0
 s_n_unknown: db "Unknown option: ", 0
 s_n_bad:    db "Bad value for: ", 0
@@ -552,6 +564,8 @@ nic_n1:     db "Realtek RTL8168 family (PCI)", 0
 nic_n2:     db "Intel e1000 / 82574L (PCI)", 0
 nic_n3:     db "Realtek RTL8139 (PCI)", 0
 nic_n4:     db "virtio-net (PCI)", 0
+nic_n5:     db "USB Ethernet (CDC-ECM)", 0
+nic_n6:     db "Intel I217 / I218 / I219 (PCH, PCI)", 0
 s_ns_dhcp:  db "DHCP (no lease yet)", 0
 s_ns_lease: db "  (DHCP, lease ", 0
 s_ns_secs:  db " s)", 0
@@ -560,7 +574,7 @@ s_ns_got:   db "Address: ", 0
 s_nolease:  db "No DHCP answer. Check the cable and the server, or set /net ip=a.b.c.d gw=a.b.c.d.", 10, 0
 s_n_lost:   db "The DHCP lease ended and could not be renewed; the network is stopped.", 10, 0
 align 8
-nic_names:  dq s_ns_unk, nic_n1, nic_n2, nic_n3, nic_n4
+nic_names:  dq s_ns_unk, nic_n1, nic_n2, nic_n3, nic_n4, nic_n5, nic_n6
 
 section .bss
 align 8

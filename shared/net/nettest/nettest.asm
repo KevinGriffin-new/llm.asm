@@ -6,6 +6,7 @@
 ; request, mirrored on COM1). See README.md.
 global _start
 global pml4_table
+extern nic_log_on
 extern nic_init, nic_link, nic_send, nic_recv, nic_mac, nic_type, nic_skip_pci
 %ifdef NT_R8169
 extern r8169_info
@@ -592,15 +593,18 @@ main:
     call    putc
 
     call    parse_cmdline
+%ifdef NOVIDEO
+    mov     dword [nic_log_on], 1       ; the serial image shows the driver's [i219] steps on COM1
+%endif
     lea     rsi, [s_nic]
     call    puts
     xor     edi, edi
     call    nic_init
     mov     edi, eax
     call    pdec
-    mov     eax, [nic_type]             ; name the card (1..5), nothing for "none found"
+    mov     eax, [nic_type]             ; name the card (1..6), nothing for "none found"
     dec     eax
-    cmp     eax, 5
+    cmp     eax, 6
     jae     .noname
     lea     rdx, [card_names]
     mov     rsi, [rdx + rax*8]
@@ -996,9 +1000,10 @@ s_nic:  db "nic=", 0
 s_dhcp: db "dhcp: asking...", 10, 0
 s_nolease: db "dhcp: no answer (raw frames only)", 10, 0
 align 8
-card_names: dq n_r8169, n_e1000, n_rtl8139, n_virtio, n_usb
+card_names: dq n_r8169, n_e1000, n_rtl8139, n_virtio, n_usb, n_i219
 n_r8169:    db " (Realtek r8169)", 0
 n_e1000:    db " (Intel e1000)", 0
+n_i219:     db " (Intel I217/I218/I219)", 0
 n_rtl8139:  db " (RTL8139)", 0
 n_virtio:   db " (virtio-net)", 0
 n_usb:      db " (USB CDC-ECM)", 0

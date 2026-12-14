@@ -109,6 +109,7 @@ section .rodata
 align 8
 nic_drivers:
 NIC vnet, 1, 4
+NIC i219, 1, 6                          ; Intel I217 / I218 / I219 (drivers/i219.asm)
 nic_drivers_end:
 
 section .bss
