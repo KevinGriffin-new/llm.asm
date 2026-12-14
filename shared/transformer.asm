@@ -105,10 +105,13 @@ extern tp_deltanet
 %endif
 %endif
 %if PREFILL_BATCHED
-extern quantize_x_q8_0_to
+extern quantize_x_q8_0_to_xs
 extern q8b_xq
 extern q8b_xs
 extern q8b_xc
+%if !AVX1
+extern q8b_xsum
+%endif
 extern q8b_n
 extern q8b_out_stride
 %endif
@@ -2540,7 +2543,7 @@ rope_heads:
 ; logits of the last one. Uses transformer_forward_batch in chunks of
 ; g_prefill_batch tokens (bit-identical to the per-token path), or the
 ; per-token transformer_forward when batching is off (g_prefill_batch == 1),
-; unsupported (FAST_Q8=0, SSE2=1, QWEN35, Q4_K, Q1_0, AVX1 with Q4_0)
+; unsupported (FAST_Q8=0, SSE2=1, QWEN35, Q1_0, AVX1 with Q4_0 / Q4_K)
 ; or its buffers are missing. Every K fits: PREFILL_MAX_K =
 ; MODEL_MAX_K, which model_init enforces (me_maxk).
 ; ----------------------------------------------------------------------------
@@ -2572,9 +2575,6 @@ transformer_prefill:
     jne     .per_token
     cmp     dword [rbx + CTX_Q4_EMBED], 0   ; Q4_0 embedding / LM head
     jne     .per_token
-%else
-    cmp     dword [rbx + CTX_Q4_TYPE], 2    ; Q4_K needs per-token activation sums
-    je      .per_token
 %endif
 
 .chunk_lp:
@@ -2663,7 +2663,12 @@ bb_matmul:
     lea     r8, [rcx + rax]             ; its block code sums (VNNI kernel)
     lea     rax, [rel q8b_xs]
     add     rcx, rax
-    call    quantize_x_q8_0_to
+%if !AVX1
+    imul    r9, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xsum]
+    add     r9, rax                     ; its xs * code sums (Q4_K weights)
+%endif
+    call    quantize_x_q8_0_to_xs
     inc     rbx
     jmp     .q_lp
 .q_done:
