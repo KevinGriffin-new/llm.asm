@@ -1,12 +1,13 @@
 ; ============================================================================
-; test_q8r.asm — Zero-libc driver for scripts/test_q8r.py: the batched Q8_0 / Q4_0
-; matmul (matmul_q8_0_batch_range, q8r_vnni_range on AVX-512 VNNI CPUs)
+; test_q8r.asm — Zero-libc driver for scripts/test_q8r.py: the batched Q8_0 /
+; Q4_0 / Q4_K matmul (matmul_q8_0_range_any with q8b_n set: q8r_vnni_range on
+; AVX-512 VNNI CPUs, matmul_q4_0_batch_range, matmul_q4k_batch_tiled)
 ; against the 1-token kernel (matmul_q8_0_range) per token, for row and
 ; token counts around the VNNI kernel's 16 x 16 tiles.
 ;
 ; stdin : u64 M, u64 K, u64 n (tokens, 1..Q8B_MAX_N), u64 format (1: v2 fp16
-;         scales, 0: v1 fp32, 2: Q4_0), n * K f32 x, M rows (row stride
-;         K + K/16, K + K/8 or K/2 + K/16)
+;         scales, 0: v1 fp32, 2: Q4_0, 3: Q4_K), n * K f32 x, M rows (row
+;         stride K + K/16, K + K/8 or K/2 + K/16)
 ; stdout: (n + 16) * M f32 of the batched kernel (the 16 * M after the n
 ;         tokens must stay the sentinel 0x7fc00001), then n * M f32 of the
 ;         1-token kernel
@@ -26,13 +27,14 @@ extern sys_write_all
 extern sys_exit_group
 extern matmul_set_fp16
 extern quantize_x_q8_0
-extern quantize_x_q8_0_to
+extern quantize_x_q8_0_to_xs
 extern matmul_q8_0_range
 extern matmul_q8_0_range_any
 extern matmul_set_wq4
 extern q8b_xq
 extern q8b_xs
 extern q8b_xc
+extern q8b_xsum
 extern q8b_n
 extern q8b_out_stride
 
@@ -86,7 +88,7 @@ _start:
 .rs:
     mov     rcx, r13
     cmp     qword [rel hdr + 24], 2
-    jne     .stride
+    jb      .stride                     ; Q4_0 / Q4_K: K/2 packed bytes
     shr     rcx, 1
 .stride:
     add     rax, rcx
@@ -95,9 +97,11 @@ _start:
     lea     rdi, [rel wbuf]
     call    read_all
 
-    xor     edi, edi
+    mov     rdi, [rel hdr + 24]         ; wtype: 2 -> 1 (Q4_0), 3 -> 2 (Q4_K)
+    dec     rdi
+    xor     eax, eax
     cmp     qword [rel hdr + 24], 2
-    sete    dil
+    cmovb   rdi, rax                    ; Q8_0: 0
     call    matmul_set_wq4
     mov     rdi, [rel hdr + 24]
     call    matmul_set_fp16
@@ -127,7 +131,10 @@ _start:
     lea     r8, [rcx + rax]
     lea     rax, [rel q8b_xs]
     add     rcx, rax
-    call    quantize_x_q8_0_to
+    imul    r9, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xsum]
+    add     r9, rax                     ; Q4_K min term
+    call    quantize_x_q8_0_to_xs
     inc     rbx
     jmp     .q
 .q_done:

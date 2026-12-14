@@ -102,11 +102,15 @@ global matmul_q4k_range
 global dequant_row_q1_0
 %endif
 global quantize_x_q8_0_to
+global quantize_x_q8_0_to_xs
 %ifndef QWEN35
 global matmul_q8_0_batch_range
 global q8b_xq
 global q8b_xs
 global q8b_xc
+%if !AVX1
+global q8b_xsum
+%endif
 %endif
 %endif
 global dequant_row_q8_0
@@ -249,7 +253,21 @@ quantize_x_q8_0:
 ;                         int32 *dst_c)
 ; Same as quantize_x_q8_0 but into caller-provided buffers (dst_q 32B aligned).
 ; dst_c (may be 0): per block -128 * the sum of its codes (q8r_vnni_range).
+; The Q4_K min-term sums go to the 1-token q8_xsum (AVX2).
+; void quantize_x_q8_0_to_xs(..., int32 *dst_c, float *dst_xsum)
+; The same, with the Q4_K sums (per block xs * the sum of its codes) in
+; dst_xsum: one slot per batch token for matmul_q4k_batch_tiled. On AVX1
+; builds dst_xsum is ignored.
 quantize_x_q8_0_to:
+%if !AVX1
+    lea     r11, [rel q8_xsum]
+    jmp     ..@q8q_body
+%endif
+quantize_x_q8_0_to_xs:
+%if !AVX1
+    mov     r11, r9                     ; dst_xsum
+%endif
+..@q8q_body:
     mov     r9, rdx
     mov     r10, rcx
     mov     rcx, rsi
@@ -270,9 +288,8 @@ quantize_x_q8_0_to:
     vmovdqa ymm11, [rel q8_pack_perm]
     vpbroadcastb ymm10, [rel q8_min_i8]
     vpbroadcastb ymm9, [rel q8_one8]
-    vpbroadcastw ymm8, [rel q8_one16]
-    lea     r11, [rel q8_xsum]          ; 1-token buffer: only Q4_K reads it, and
-%endif                                  ; Q4_K models prefill token by token
+    vpbroadcastw ymm8, [rel q8_one16]  ; r11 = xsum destination (set above)
+%endif
 
     xor     eax, eax                    ; b = 0
     xor     r8d, r8d                    ; x byte offset (b * 128)
@@ -1370,6 +1387,215 @@ matmul_weight_dispatch:
 %endif
 
 %ifndef QWEN35
+%if !AVX1
+; ----------------------------------------------------------------------------
+; matmul_q4k_batch_tiled(W rdi, out rdx, K rcx, r0 r8, r1 r9)
+; Batched Q4_K x q8b_n tokens (batched prefill), weight-reuse tiled:
+; per row and super-block the header is decoded and the 256 nibbles unpacked
+; ONCE into an L1 scratch, then every token of the batch runs the remaining
+; Q4-A5 steps on it. Per (row, token) this is exactly matmul_q4k_range's
+; sequence (S_j = fl(fl(sc_j*d)*xs_j), G += M_j*xsum_j, F += T*S in super-block
+; order, ((F0+F1)+(F2+F3)) - ((G0+G1)+(G2+G3))), so results are bit-identical;
+; only the per-token header decode, nibble unpack and call overhead are gone.
+; Activations: q8b_xq / q8b_xs / q8b_xsum slot b; out + b*q8b_out_stride + r*4.
+; ----------------------------------------------------------------------------
+%define Q4KB_CODES   0
+%define Q4KB_F       256
+%define Q4KB_G       (256 + Q8B_MAX_N * 16)
+%define Q4KB_LOC     (256 + Q8B_MAX_N * 32)
+%define Q4KB_SAVE    (Q4KB_LOC + 0)
+%define Q4KB_OUT     (Q4KB_LOC + 8)
+%define Q4KB_R1      (Q4KB_LOC + 16)
+%define Q4KB_STRIDE  (Q4KB_LOC + 24)
+%define Q4KB_HOFF    (Q4KB_LOC + 32)
+%define Q4KB_FRAME   (Q4KB_LOC + 64)
+matmul_q4k_batch_tiled:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rax, rsp
+    sub     rsp, Q4KB_FRAME + 32
+    and     rsp, -32
+    mov     [rsp + Q4KB_SAVE], rax
+    mov     [rsp + Q4KB_OUT], rdx
+    mov     [rsp + Q4KB_R1], r9
+    mov     r15, rcx                    ; K
+    mov     rax, rcx
+    shr     rax, 1                      ; K/2: header area offset
+    mov     [rsp + Q4KB_HOFF], rax
+    mov     r14, rcx
+    shr     r14, 4
+    add     r14, rax                    ; row_stride = K/2 + K/16
+    mov     [rsp + Q4KB_STRIDE], r14
+    mov     r12, r8                     ; r
+    mov     r13, r8
+    imul    r13, r14
+    add     r13, rdi                    ; row pointer
+    vpbroadcastw ymm15, [rel q8_one16]
+    vpbroadcastb ymm5, [rel q4_mask0f]
+    mov     r10, [rel q8b_n]
+
+.row:
+    cmp     r12, [rsp + Q4KB_R1]
+    jae     .exit
+    vxorps  xmm0, xmm0, xmm0
+    xor     ecx, ecx
+.zero:
+    mov     rax, rcx
+    shl     rax, 4
+    vmovaps [rsp + Q4KB_F + rax], xmm0
+    vmovaps [rsp + Q4KB_G + rax], xmm0
+    inc     ecx
+    cmp     rcx, r10
+    jb      .zero
+
+    xor     r9d, r9d                    ; activation byte offset j * 256
+.sb:
+    mov     rax, r9
+    shr     rax, 4
+    add     rax, [rsp + Q4KB_HOFF]
+    add     rax, r13                    ; super-block header
+    vmovd      xmm8, dword [rax]                ; d, dmin (fp16)
+    vcvtph2ps  xmm8, xmm8
+    vpmovzxbd  ymm9, qword [rax + 4]            ; 8 x (sc_lo | m_lo << 4)
+    vpbroadcastd ymm10, dword [rax + 12]        ; high bits
+    vpsrlvd    ymm11, ymm10, [rel q4k_sh_sc]
+    vpsrlvd    ymm10, ymm10, [rel q4k_sh_m]
+    vpand      ymm11, ymm11, [rel q4k_dw3]
+    vpand      ymm10, ymm10, [rel q4k_dw3]
+    vpslld     ymm11, ymm11, 4
+    vpslld     ymm10, ymm10, 4
+    vpand      ymm6, ymm9, ymm5                 ; sc_lo
+    vpsrld     ymm7, ymm9, 4                    ; m_lo
+    vpor       ymm6, ymm6, ymm11                ; sc_j
+    vpor       ymm7, ymm7, ymm10                ; m_j
+    vcvtdq2ps  ymm6, ymm6
+    vcvtdq2ps  ymm7, ymm7
+    vbroadcastss ymm9, xmm8                     ; d
+    vmovshdup  xmm10, xmm8
+    vbroadcastss ymm10, xmm10                   ; dmin
+    vmulps     ymm14, ymm6, ymm9                ; fl(sc_j * d)
+    vmulps     ymm11, ymm7, ymm10               ; M_j = fl(m_j * dmin)
+    vextractf128 xmm10, ymm11, 1                ; M_4..7
+
+    mov     rcx, r9
+    shr     rcx, 1
+    add     rcx, r13                    ; packed codes of this super-block
+    mov     rax, [rsp + Q4KB_STRIDE]
+    prefetcht0 [rcx + rax]              ; the next row's codes (same super-block)
+    prefetcht0 [rcx + rax + 64]
+%assign g 0
+%rep 4
+    vmovdqu ymm6, [rcx + 32 * g]
+    vpsrlw  ymm7, ymm6, 4
+    vpand   ymm6, ymm6, ymm5
+    vpand   ymm7, ymm7, ymm5
+    vmovdqa [rsp + Q4KB_CODES + 64 * g], ymm6       ; codes of x[64g .. 64g+31]
+    vmovdqa [rsp + Q4KB_CODES + 64 * g + 32], ymm7  ; codes of x[64g+32 .. 64g+63]
+%assign g g + 1
+%endrep
+
+    lea     rbx, [rel q8b_xq]
+    add     rbx, r9
+    mov     rax, r9
+    shr     rax, 3                      ; xs / xsum offset j * 32
+    lea     rbp, [rel q8b_xs]
+    add     rbp, rax
+    lea     r11, [rel q8b_xsum]
+    add     r11, rax
+    lea     rsi, [rsp + Q4KB_F]
+    lea     rdi, [rsp + Q4KB_G]
+    xor     r14d, r14d
+align 16
+.tok:
+    vmulps      ymm13, ymm14, [rbp]             ; S_j = fl(fl(sc_j*d) * xs_j)
+    vmovaps     xmm12, [rdi]
+    vfmadd231ps xmm12, xmm11, [r11]             ; G += M_j * xsum_j, j = 0..3
+    vfmadd231ps xmm12, xmm10, [r11 + 16]        ; j = 4..7
+    vmovaps     [rdi], xmm12
+    vmovaps     xmm4, [rsi]
+    vmovdqa     ymm6, [rsp + Q4KB_CODES + 0]
+    vmovdqa     ymm7, [rsp + Q4KB_CODES + 32]
+    vmovdqa     ymm8, [rsp + Q4KB_CODES + 64]
+    vmovdqa     ymm9, [rsp + Q4KB_CODES + 96]
+    vpmaddubsw  ymm0, ymm6, [rbx + 0]
+    vpmaddubsw  ymm1, ymm7, [rbx + 32]
+    vpmaddubsw  ymm2, ymm8, [rbx + 64]
+    vpmaddubsw  ymm3, ymm9, [rbx + 96]
+    vpmaddwd    ymm0, ymm0, ymm15
+    vpmaddwd    ymm1, ymm1, ymm15
+    vpmaddwd    ymm2, ymm2, ymm15
+    vpmaddwd    ymm3, ymm3, ymm15
+    A5_T4                                       ; T0..T3
+    vfmadd231ps xmm4, xmm0, xmm13
+    vmovdqa     ymm6, [rsp + Q4KB_CODES + 128]
+    vmovdqa     ymm7, [rsp + Q4KB_CODES + 160]
+    vmovdqa     ymm8, [rsp + Q4KB_CODES + 192]
+    vmovdqa     ymm9, [rsp + Q4KB_CODES + 224]
+    vpmaddubsw  ymm0, ymm6, [rbx + 128]
+    vpmaddubsw  ymm1, ymm7, [rbx + 160]
+    vpmaddubsw  ymm2, ymm8, [rbx + 192]
+    vpmaddubsw  ymm3, ymm9, [rbx + 224]
+    vpmaddwd    ymm0, ymm0, ymm15
+    vpmaddwd    ymm1, ymm1, ymm15
+    vpmaddwd    ymm2, ymm2, ymm15
+    vpmaddwd    ymm3, ymm3, ymm15
+    A5_T4                                       ; T4..T7
+    vextractf128 xmm1, ymm13, 1
+    vfmadd231ps xmm4, xmm0, xmm1
+    vmovaps     [rsi], xmm4
+    add     rbx, Q8B_XQ_STRIDE
+    add     rbp, Q8B_XS_STRIDE
+    add     r11, Q8B_XS_STRIDE
+    add     rsi, 16
+    add     rdi, 16
+    inc     r14
+    cmp     r14, r10
+    jb      .tok
+
+    add     r9, 256
+    cmp     r9, r15
+    jb      .sb
+
+    mov     rdx, [rsp + Q4KB_OUT]
+    lea     rdx, [rdx + r12 * 4]
+    lea     rsi, [rsp + Q4KB_F]
+    lea     rdi, [rsp + Q4KB_G]
+    xor     r14d, r14d
+.st:
+    vmovaps xmm4, [rsi]
+    vmovaps xmm12, [rdi]
+    vhaddps xmm0, xmm4, xmm4
+    vhaddps xmm0, xmm0, xmm0            ; (F0+F1)+(F2+F3)
+    vhaddps xmm1, xmm12, xmm12
+    vhaddps xmm1, xmm1, xmm1            ; (G0+G1)+(G2+G3)
+    vsubss  xmm0, xmm0, xmm1
+    vmovss  [rdx], xmm0
+    add     rdx, [rel q8b_out_stride]
+    add     rsi, 16
+    add     rdi, 16
+    inc     r14
+    cmp     r14, r10
+    jb      .st
+
+    add     r13, [rsp + Q4KB_STRIDE]
+    inc     r12
+    jmp     .row
+
+.exit:
+    mov     rsp, [rsp + Q4KB_SAVE]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
 ; Batched prefill only (transformer.asm prefills per token in the qwen35 kernel)
 ; ----------------------------------------------------------------------------
 ; void matmul_q8_0_batch_range(const void *W, (unused), float *out,
@@ -1912,6 +2138,8 @@ matmul_q8_0_range_any:
     je      matmul_q8_0_range
     cmp     dword [rel g_wtype], 1
     je      matmul_q4_0_batch_range
+    cmp     dword [rel g_wtype], 2
+    je      matmul_q4k_batch_tiled
     jmp     matmul_q8_0_batch_range
 %else
     jne     matmul_q8_0_batch_range
@@ -2335,6 +2563,10 @@ alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
 alignb 64
 q8b_xc:       resb Q8B_MAX_N * Q8B_XS_STRIDE    ; per token: -128 * block code sums
+%if !AVX1
+alignb 64
+q8b_xsum:     resb Q8B_MAX_N * Q8B_XS_STRIDE    ; per token: xs * block code sums (Q4_K)
+%endif
 g_q8vnni:     resd 1                    ; 1: q8r_vnni_range (matmul_set_fp16)
 %endif
 %endif
