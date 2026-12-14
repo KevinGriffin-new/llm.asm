@@ -214,7 +214,8 @@ OS_OBJS := \
 	$(OS_BUILD)/ctxshift.o \
 	$(OS_BUILD)/usb2ps2.o \
 	$(OS_BUILD)/xhci.o \
-	$(OS_BUILD)/xhci_drivers_hid.o
+	$(OS_BUILD)/xhci_drivers_hid.o \
+	$(OS_BUILD)/pci.o
 ifeq ($(TLOG),1)
 OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
 ifeq ($(NET),1)
@@ -226,7 +227,7 @@ endif
 NET_CORE    := nic nicutil netstack dhcp
 NET_DRIVERS := virtio_net
 ifeq ($(NET),1)
-OS_OBJS += $(OS_BUILD)/netcmd.o $(OS_BUILD)/pci.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
+OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o)
 endif
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
@@ -332,6 +333,7 @@ $(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/consta
 $(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
 
 $(OS_BUILD)/boot.o $(OS_BUILD)/kernel.o: $(P2_DIR)/uefi_handoff.inc
+$(OS_BUILD)/kernel.o: $(P2_DIR)/pcicmd.inc
 
 # both are assembled with MAX_CHAT_SESSIONS: tlogcmd.o picks the current session's ring with it
 $(OS_BUILD)/kernel.o $(OS_BUILD)/tlogcmd.o: $(CHAT_SESSIONS_STAMP)
